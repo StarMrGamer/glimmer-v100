@@ -1,0 +1,8 @@
+build/
+*.o
+*.so
+*.gguf
+parity/
+server.log
+*.log
+.DS_Store
