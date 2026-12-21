@@ -2014,6 +2014,7 @@ struct Engine {
         enum State { IDLE, PREFILL, DECODE } state = IDLE;
         std::shared_ptr<ClientJob> job;
         std::vector<int> prompt;
+        uint64_t last_use = 0;
         int prefill_i = 0;
         int depth = 1, cooldown = 0, verified = 0, accepted = 0;
         int pos = 0;
@@ -2142,7 +2143,16 @@ struct Engine {
         return true;
     }
 
-    void prepare_slot(int si, const std::shared_ptr<ClientJob>& job) {
+    int reusable_prefix(const Slot& st, const std::vector<int>& prompt) const {
+        const int limit = std::min(int(prompt.size()), st.kv_len);
+        int n = 0;
+        while (n < limit && st.kv_ids[n] == prompt[n]) ++n;
+        // Once the local ring wraps, a truncated prefix may need overwritten keys.
+        if (st.kv_len > r.local_cap && n != st.kv_len) return 0;
+        return n;
+    }
+
+    void prepare_slot(int si, const std::shared_ptr<ClientJob>& job, int lcp) {
         Slot& st = slots[size_t(si)];
         st.depth = std::min(2, r.spec_lookahead);
         st.cooldown = st.verified = st.accepted = 0;
@@ -2154,13 +2164,6 @@ struct Engine {
                         : (uint64_t(std::random_device{}()) << 32) ^ uint64_t(std::time(nullptr)));
         const std::vector<int>& prompt = st.prompt;
 
-        // Per-slot prefix KV cache reuse (same rule as single-request path).
-        int lcp = 0;
-        {
-            const int lim = std::min(int(prompt.size()), st.kv_len);
-            while (lcp < lim && st.kv_ids[size_t(lcp)] == prompt[size_t(lcp)]) ++lcp;
-            if (st.kv_len > r.local_cap && lcp != st.kv_len) lcp = 0;
-        }
         st.kv_len = lcp;
         st.kv_ids.resize(size_t(lcp));
         st.logits_pos = -1;
@@ -2282,15 +2285,43 @@ struct Engine {
 
     void run_multi() {
         slots.resize(size_t(max_seqs));
+        int next_prefill = 0;
+        uint64_t admission = 0;
         for (;;) {
-            {
-                std::lock_guard<std::mutex> lk(q_mu);
-                for (int s = 0; s < max_seqs && !pending.empty(); ++s) {
-                    if (slots[size_t(s)].state != Slot::IDLE) continue;
-                    auto job = pending.front();
-                    pending.pop_front();
-                    prepare_slot(s, job);
+            // Admit in FIFO order. Break cache ties by least recent use.
+            for (int admitted = 0; admitted < max_seqs; ++admitted) {
+                std::shared_ptr<ClientJob> job;
+                {
+                    std::lock_guard<std::mutex> lk(q_mu);
+                    if (pending.empty()) break;
+                    job = pending.front();
                 }
+                int best = -1, prefix = -1, empty = -1;
+                for (int s = 0; s < max_seqs; ++s) {
+                    if (slots[s].state != Slot::IDLE) continue;
+                    int n = reusable_prefix(slots[s], job->prompt);
+                    if (!slots[s].kv_len) empty = s;
+                    if (best < 0 || n > prefix ||
+                        (n == prefix && slots[s].last_use < slots[best].last_use)) {
+                        best = s;
+                        prefix = n;
+                    }
+                }
+                if (best < 0) break;
+                // A BOS token or common header alone should not evict an unrelated chat.
+                // Preserve the prior conversation if more tokens would be lost than reused.
+                if (empty >= 0 && slots[best].kv_len - prefix > prefix &&
+                    prefix < int(job->prompt.size())) {
+                    best = empty;
+                    prefix = 0;
+                }
+                slots[best].last_use = ++admission;
+                {
+                    // Only this scheduler thread removes jobs. Producers append.
+                    std::lock_guard<std::mutex> lk(q_mu);
+                    pending.pop_front();
+                }
+                prepare_slot(best, job, prefix);
             }
             bool any = false;
             for (int s = 0; s < max_seqs; ++s) {
@@ -2312,8 +2343,12 @@ struct Engine {
             // Interleave one prefill chunk with a batched decode step over all
             // currently decoding sequences.
             int ps = -1;
-            for (int s = 0; s < max_seqs; ++s) {
-                if (slots[size_t(s)].state == Slot::PREFILL) { ps = s; break; }
+            for (int i = 0; i < max_seqs; ++i) {
+                int s = (next_prefill + i) % max_seqs;
+                if (slots[s].state != Slot::PREFILL) continue;
+                ps = s;
+                next_prefill = (s + 1) % max_seqs;
+                break;
             }
             if (ps >= 0) process_prefill_chunk(ps);
 

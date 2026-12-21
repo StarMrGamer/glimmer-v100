@@ -192,3 +192,16 @@ Run `python3 tests/compare_sampling.py LABEL` against a local idle server
 to save test responses in the working directory. Compare files across
 builds with different labels. For the standalone GPU check, compile
 `tests/rank_test.cu` with `build/kernels.o` and the same sm_70 nvcc flags.
+
+### Multi-slot scheduling
+
+Pending requests stay in arrival order. The scheduler selects the idle slot
+with the longest reusable token prefix, breaking ties by least recent use.
+It prefers a free empty cache when a partial match would discard more
+tokens than it reuses. Once the local ring has wrapped, only a match
+covering the full cached sequence is reused. Active prefills alternate
+one chunk at a time to let short prompts progress during long requests.
+
+Run `python3 tests/cachebench.py LABEL` from a scratch directory against
+the local idle server to time alternating chat prefixes and a short prompt
+arriving during a long prefill. Each request generates one token.
