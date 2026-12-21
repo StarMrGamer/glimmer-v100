@@ -312,3 +312,8 @@ void attn_decode_batch_gated_i8_launch(
     __half* out, const int* d_pos, const int* d_slots, int T,
     int n_q_heads, int n_kv_heads, int head_dim, int cap, int ring,
     int window, float scale, int64_t slot_stride, cudaStream_t stream);
+
+struct RankedToken { float value; int id; };
+constexpr int rank_tile = 1024;
+void rank_rows_launch(const float* x, int rows, int n, int k, RankedToken* tiles,
+                      RankedToken* out, cudaStream_t stream);

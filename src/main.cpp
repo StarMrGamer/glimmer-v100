@@ -322,6 +322,19 @@ struct Runner {
     int* d_sample_id = nullptr;
     float* d_sample_val = nullptr;
     float* d_argmax_scratch = nullptr;
+    RankedToken *rank_tiles = nullptr, *rank_out = nullptr, *host_rank = nullptr;
+    bool slot_spec = false;
+
+    // The scheduler owns these buffers until the single stream completes.
+    bool rank_rows(const float* x, int rows, int k) {
+        if (!rank_tiles || k < 1 || k > 256 || rows < 1 || rows > kMaxVerify) return false;
+        rank_rows_launch(x, rows, V, k, rank_tiles, rank_out, stream);
+        CK(cudaMemcpyAsync(host_rank, rank_out, rows * k * sizeof(RankedToken),
+                           cudaMemcpyDeviceToHost, stream));
+        CK(cudaStreamSynchronize(stream));
+        return true;
+    }
+
     int* d_topk_ids = nullptr;
     float* d_topk_vals = nullptr;
 
@@ -691,6 +704,13 @@ struct Runner {
         CK(cudaMalloc(&d_sample_id, sizeof(int)));
         CK(cudaMalloc(&d_sample_val, sizeof(float)));
         CK(cudaMalloc(&d_argmax_scratch, 2 * 256 * sizeof(float)));
+        int tiles = (V + rank_tile - 1) / rank_tile;
+        if (tiles <= 256) {
+            size_t bytes = kMaxVerify * 256 * sizeof(RankedToken);
+            CK(cudaMalloc(&rank_tiles, tiles * bytes));
+            CK(cudaMalloc(&rank_out, bytes));
+            CK(cudaMallocHost(&host_rank, bytes));
+        }
         CK(cudaMalloc(&d_topk_ids, 256 * sizeof(int)));
         CK(cudaMalloc(&d_topk_vals, 256 * sizeof(float)));
         {
@@ -1084,9 +1104,7 @@ struct Runner {
                 d_b_xq, d_b_xd, d_b_xsum, T, E, stream);
         }
         finalize_logits_launch(d_b_logits, T * V, g.logit_scale, g.logit_softcap, stream);
-        // Synchronize here: the host-side inputs are pageable vectors and the
-        // caller immediately samples from d_b_logits.
-        CK(cudaStreamSynchronize(stream));
+        // Inputs stay alive in run_multi until the batch sampler waits on this stream.
         return true;
     }
 
@@ -1467,6 +1485,36 @@ static int sample_token(const std::vector<float>& logits, const GenParams& gp,
     return c[cut - 1].second;
 }
 
+static int sample_rank(const RankedToken* rank, int k, const GenParams& gp, std::mt19937_64& rng) {
+    if (gp.temperature <= 0.0f) return rank[0].id;
+    std::vector<double> probs(static_cast<size_t>(k));
+    const double inv_t = 1.0 / double(gp.temperature);
+    const double mx = double(rank[0].value);
+    double sum = 0.0;
+    for (int i = 0; i < k; ++i) {
+        probs[size_t(i)] = std::exp((double(rank[i].value) - mx) * inv_t);
+        sum += probs[size_t(i)];
+    }
+    int cut = k;
+    if (gp.top_p > 0.0f && gp.top_p < 1.0f) {
+        double cum = 0.0;
+        for (int i = 0; i < k; ++i) {
+            cum += probs[size_t(i)] / sum;
+            if (cum >= double(gp.top_p)) { cut = i + 1; break; }
+        }
+    }
+    double sum2 = 0.0;
+    for (int i = 0; i < cut; ++i) sum2 += probs[size_t(i)];
+    std::uniform_real_distribution<double> dist(0.0, sum2);
+    double rr = dist(rng);
+    double acc = 0.0;
+    for (int i = 0; i < cut; ++i) {
+        acc += probs[size_t(i)];
+        if (rr <= acc) return rank[i].id;
+    }
+    return rank[std::max(0, cut - 1)].id;
+}
+
 static int sample_token_gpu_from(Runner& r, const float* logits_dev,
                                  const GenParams& gp, std::mt19937_64& rng) {
     if (gp.temperature <= 0.0f) {
@@ -1486,6 +1534,7 @@ static int sample_token_gpu_from(Runner& r, const float* logits_dev,
         CK(cudaStreamSynchronize(r.stream));
         return sample_token(r.hlog, gp, rng);
     }
+    if (r.rank_rows(logits_dev, 1, k)) return sample_rank(r.host_rank, k, gp, rng);
     std::vector<int> ids(static_cast<size_t>(k), 0);
     std::vector<float> vals(static_cast<size_t>(k), 0.0f);
     topk_f32_launch(logits_dev, V, k, r.d_topk_ids, r.d_topk_vals, r.stream);
@@ -1495,32 +1544,9 @@ static int sample_token_gpu_from(Runner& r, const float* logits_dev,
                        cudaMemcpyDeviceToHost, r.stream));
     CK(cudaStreamSynchronize(r.stream));
 
-    std::vector<double> probs(static_cast<size_t>(k));
-    const double inv_t = 1.0 / double(gp.temperature);
-    const double mx = double(vals[0]);
-    double sum = 0.0;
-    for (int i = 0; i < k; ++i) {
-        probs[size_t(i)] = std::exp((double(vals[size_t(i)]) - mx) * inv_t);
-        sum += probs[size_t(i)];
-    }
-    int cut = k;
-    if (gp.top_p > 0.0f && gp.top_p < 1.0f) {
-        double cum = 0.0;
-        for (int i = 0; i < k; ++i) {
-            cum += probs[size_t(i)] / sum;
-            if (cum >= double(gp.top_p)) { cut = i + 1; break; }
-        }
-    }
-    double sum2 = 0.0;
-    for (int i = 0; i < cut; ++i) sum2 += probs[size_t(i)];
-    std::uniform_real_distribution<double> dist(0.0, sum2);
-    double rr = dist(rng);
-    double acc = 0.0;
-    for (int i = 0; i < cut; ++i) {
-        acc += probs[size_t(i)];
-        if (rr <= acc) return ids[size_t(i)];
-    }
-    return ids[size_t(std::max(0, cut - 1))];
+    RankedToken fallback[256];
+    for (int i = 0; i < k; ++i) fallback[i] = {vals[i], ids[i]};
+    return sample_rank(fallback, k, gp, rng);
 }
 
 static int sample_token_gpu(Runner& r, const GenParams& gp, std::mt19937_64& rng) {
@@ -1989,6 +2015,7 @@ struct Engine {
         std::shared_ptr<ClientJob> job;
         std::vector<int> prompt;
         int prefill_i = 0;
+        int depth = 1, cooldown = 0, verified = 0, accepted = 0;
         int pos = 0;
         int pending_tok = -1;
         int pending_pos = 0;
@@ -2069,6 +2096,8 @@ struct Engine {
             st.out.ok = false;
             st.out.error = error;
         }
+        if (st.verified)
+            std::fprintf(stderr, "slot=%d spec accepted=%d proposed=%d\n", si, st.accepted, st.verified);
         if (st.job) st.job->finish(st.out);
         st.job.reset();
         st.prompt.clear();
@@ -2115,6 +2144,8 @@ struct Engine {
 
     void prepare_slot(int si, const std::shared_ptr<ClientJob>& job) {
         Slot& st = slots[size_t(si)];
+        st.depth = std::min(2, r.spec_lookahead);
+        st.cooldown = st.verified = st.accepted = 0;
         st.job = job;
         st.prompt = job->prompt;
         st.out = GenOut();
@@ -2197,6 +2228,58 @@ struct Engine {
         st.state = Slot::DECODE;
     }
 
+    // The pending input was already emitted (or is the final cached prompt token).
+    // Draw from verifier rows only until the first mismatch, keeping the RNG in step.
+    bool speculate(int si) {
+        Slot& st = slots[si];
+        const auto& gp = st.job->gp;
+        const int pos = st.pending_pos;
+        if (!r.slot_spec || st.depth <= 0 || pos != st.kv_len ||
+            r.spec_min_ngram < 1 || r.spec_min_ngram > 8) return false;
+        if (st.cooldown) { --st.cooldown; return false; }
+        const bool greedy = gp.temperature <= 0;
+        if (!greedy && (!r.rank_tiles || gp.top_k <= 0 || gp.top_k > 256 || gp.top_k >= r.V))
+            return false;
+        int limit = std::min({st.depth, Runner::kMaxVerify - 1,
+                             st.budget - int(st.out.ids.size()) - 1, r.slot_ctx - pos - 1});
+        // Preserve partial-prefix reuse when crossing the first local-cache wrap.
+        if (pos <= r.local_cap) limit = std::min(limit, r.local_cap - pos - 1);
+        if (limit < 1) return false;
+        int draft[Runner::kMaxVerify] = {st.pending_tok};
+        int k = 0;
+        for (int len = std::min(8, pos); len >= r.spec_min_ngram && !k; --len) {
+            for (int end = pos - 1; end >= len - 1; --end) {
+                if (st.kv_ids[end] != draft[0]) continue;
+                if (!std::equal(st.kv_ids.begin() + end - len + 1, st.kv_ids.begin() + end,
+                                st.kv_ids.begin() + pos - len + 1)) continue;
+                k = std::min(limit, pos - end);
+                for (int j = 1; j <= k; ++j)
+                    draft[j] = end + j == pos ? draft[0] : st.kv_ids[end + j];
+                break;
+            }
+        }
+        if (!k || !r.prefill_batch(draft, k + 1, pos, false, true, si)) return false;
+        std::vector<int> ids;
+        if (greedy) r.batch_argmax(k + 1, ids);
+        else r.rank_rows(r.d_b_logits, k + 1, gp.top_k);
+        st.verified += k;
+        for (int j = 0; j <= k; ++j) {
+            note_kv(st, draft[j], pos + j);
+            st.logits_pos = pos + j;
+            int next = greedy ? ids[j] : sample_rank(r.host_rank + j * gp.top_k, gp.top_k, gp, st.rng);
+            if (j < k && next == draft[j + 1]) ++st.accepted;
+            if (!emit_token_slot(st, next)) { finish_slot(si); return true; }
+            if (j == k || next != draft[j + 1]) {
+                st.pending_tok = next;
+                st.pos = st.pending_pos = pos + j + 1;
+                st.depth = j == k ? std::min(st.depth + 1, r.spec_lookahead) : std::max(1, j);
+                if (!j) st.cooldown = 8;
+                break;
+            }
+        }
+        return true;
+    }
+
     void run_multi() {
         slots.resize(size_t(max_seqs));
         for (;;) {
@@ -2246,6 +2329,7 @@ struct Engine {
             }
             if (ids.size() == 1) {
                 const int si = ids[0];
+                if (ps < 0 && speculate(si)) continue;
                 Slot& st = slots[size_t(si)];
                 const int tok_in = toks[0];
                 const int pos_in = poss[0];
@@ -2272,13 +2356,26 @@ struct Engine {
                     for (int s : idxs) finish_slot(s, "decode failed");
                 } else {
                     const int T = int(ids.size());
+                    // A shared maximum k lets mixed rows use one launch and one D2H.
+                    int width = 0;
+                    for (int si : idxs) {
+                        const auto& gp = slots[si].job->gp;
+                        if (gp.temperature > 0)
+                            width = std::max(width, gp.top_k > 0 ? gp.top_k : r.V);
+                    }
+                    std::vector<int> greedy;
+                    if (!width) r.batch_argmax(T, greedy);
+                    bool ranked = width > 0 && width < r.V && r.rank_rows(r.d_b_logits, T, width);
                     for (int t = 0; t < T; ++t) {
                         const int si = idxs[size_t(t)];
                         Slot& st = slots[size_t(si)];
                         note_kv(st, toks[size_t(t)], poss[size_t(t)]);
                         st.logits_pos = poss[size_t(t)];
                         const float* row = r.d_b_logits + static_cast<size_t>(t) * r.V;
-                        const int tok = sample_token_gpu_from(r, row, st.job->gp, st.rng);
+                        const auto& gp = st.job->gp;
+                        const int tok = !width ? greedy[t] : ranked
+                            ? sample_rank(r.host_rank + t * width, gp.top_k, gp, st.rng)
+                            : sample_token_gpu_from(r, row, gp, st.rng);
                         if (!emit_token_slot(st, tok)) {
                             finish_slot(si);
                         } else {
@@ -2527,6 +2624,7 @@ int main(int argc, char** argv) {
     bool serve = false;
     bool kernel_bench = false;
     int port = 8080;
+    bool slot_spec = false;
     int spec_lookahead = 4;
     int spec_min_ngram = 5;
     int prefill_chunk = 64;
@@ -2549,13 +2647,14 @@ int main(int argc, char** argv) {
         else if (a == "--kernel-bench") kernel_bench = true;
         else if (a == "--port") port = std::atoi(next().c_str());
         else if (a == "--model-id") model_id = next();
+        else if (a == "--slot-spec") slot_spec = true;
         else if (a == "--spec") spec_lookahead = std::atoi(next().c_str());
         else if (a == "--spec-min-ngram") spec_min_ngram = std::atoi(next().c_str());
         else if (a == "--prefill-chunk") prefill_chunk = std::atoi(next().c_str());
         else if (a == "--max-seqs") max_seqs = std::atoi(next().c_str());
         else if (a == "--slot-ctx") slot_ctx_arg = std::atoi(next().c_str());
         else if (a == "--help") {
-            std::printf("usage: %s --model M.gguf --ctx N [--serve --port 8080] [--max-seqs N] [--slot-ctx N] [--prompt TEXT | --prompt-ids IDS | --prompt-ids-file F] [--max-tokens N] [--dump-logits F] [--tokenize-only] [--spec N] [--spec-min-ngram N] [--prefill-chunk N] [--kernel-bench]\n", argv[0]);
+            std::printf("usage: %s --model M.gguf --ctx N [--serve --port 8080] [--max-seqs N] [--slot-ctx N] [--prompt TEXT | --prompt-ids IDS | --prompt-ids-file F] [--max-tokens N] [--dump-logits F] [--tokenize-only] [--slot-spec] [--spec N] [--spec-min-ngram N] [--prefill-chunk N] [--kernel-bench]\n", argv[0]);
             return 0;
         } else { std::fprintf(stderr, "unknown arg %s\n", a.c_str()); return 1; }
     }
@@ -2582,6 +2681,7 @@ int main(int argc, char** argv) {
     }
 
     Runner r;
+    r.slot_spec = slot_spec;
     r.spec_lookahead = spec_lookahead;
     r.spec_min_ngram = spec_min_ngram;
     r.prefill_chunk = std::max(1, prefill_chunk);

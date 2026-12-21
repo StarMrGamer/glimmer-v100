@@ -170,3 +170,25 @@ tests/llama_probe.cpp  llama.cpp tokenization/logit reference dumper
 tests/q8_bench.cu     Q4_K x Q8_1 GEMV benchmark
 tests/shape_bench.cu  per-matrix-shape GEMV benchmark
 ```
+
+## Multi-slot sampling and prompt lookup
+
+Use `--slot-spec --spec 4 --spec-min-ngram 5` with the multi-slot server to
+enable adaptive prompt lookup when a single sequence is decoding and no
+prefill chunk ran that turn. Omit `--slot-spec` to disable it. Single-slot
+mode keeps the existing greedy lookup implementation. The multi-slot path
+matches token suffixes on the CPU, verifies proposals on the GPU and only
+consumes random draws up to the first mismatch. It backs off for eight
+steps after a full rejection. Verification uses batched kernels, so rounding
+may change output close to decision boundaries. Greedy and sampled top-k
+(1–256) are supported. Larger or unbounded sampling uses the regular path.
+
+For this vocabulary the GPU ranks 1024-token tiles in parallel, then merges
+their candidates. A mixed decode batch shares a single result transfer
+when all sampled rows use supported top-k. Sampling from those candidates
+keeps the existing CPU top-p and seeded RNG. Greedy batches use row argmax.
+
+Run `python3 tests/compare_sampling.py LABEL` against a local idle server
+to save test responses in the working directory. Compare files across
+builds with different labels. For the standalone GPU check, compile
+`tests/rank_test.cu` with `build/kernels.o` and the same sm_70 nvcc flags.

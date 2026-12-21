@@ -3417,3 +3417,60 @@ void gemm_q4k_f32_q8_batched_launch(
     }
 #undef GB_CASE
 }
+
+#include <cub/block/block_radix_sort.cuh>
+#include <cub/block/block_reduce.cuh>
+
+namespace {
+// Stable descending sort of each contiguous tile keeps equal scores in token-ID order.
+__global__ void rank_tiles(const float* x, int n, int k, RankedToken* tiles) {
+    using Sort = cub::BlockRadixSort<float, 256, 4, int>;
+    __shared__ typename Sort::TempStorage storage;
+    float values[4];
+    int ids[4];
+    const int first = blockIdx.x * rank_tile + threadIdx.x * 4;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int i = first + j;
+        ids[j] = i;
+        float v = i < n ? x[blockIdx.y * n + i] : -INFINITY;
+        values[j] = v == 0.f ? 0.f : v;
+    }
+    Sort(storage).SortDescendingBlockedToStriped(values, ids);
+    if (threadIdx.x < k)
+        tiles[(blockIdx.y * gridDim.x + blockIdx.x) * k + threadIdx.x] = {values[0], ids[0]};
+}
+
+struct BestRank {
+    __device__ RankedToken operator()(RankedToken a, RankedToken b) const {
+        return better_pair(a.value, a.id, b.value, b.id) ? a : b;
+    }
+};
+
+// Each lane owns one sorted list. Only the winning list advances.
+__global__ void merge_ranks(const RankedToken* lists, int count, int k, RankedToken* out) {
+    using Reduce = cub::BlockReduce<RankedToken, 256>;
+    __shared__ typename Reduce::TempStorage storage;
+    __shared__ int winner;
+    int lane = threadIdx.x, pos = 0;
+    int base = (blockIdx.x * count + lane) * k;
+    RankedToken head = lane < count ? lists[base] : RankedToken{-INFINITY, INT_MAX};
+    for (int i = 0; i < k; ++i) {
+        RankedToken best = Reduce(storage).Reduce(head, BestRank{});
+        if (!lane) {
+            out[blockIdx.x * k + i] = best;
+            winner = best.id;
+        }
+        __syncthreads();
+        if (head.id == winner && ++pos < k) head = lists[base + pos];
+        __syncthreads();
+    }
+}
+}
+
+void rank_rows_launch(const float* x, int rows, int n, int k, RankedToken* tiles,
+                      RankedToken* out, cudaStream_t stream) {
+    int count = (n + rank_tile - 1) / rank_tile;
+    rank_tiles<<<dim3(count, rows), 256, 0, stream>>>(x, n, k, tiles);
+    merge_ranks<<<rows, 256, 0, stream>>>(tiles, count, k, out);
+}
