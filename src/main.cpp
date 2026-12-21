@@ -4,16 +4,21 @@
 
 #include <algorithm>
 #include <arpa/inet.h>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <exception>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <fcntl.h>
 #include <fstream>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <netinet/in.h>
 #include <random>
 #include <string>
@@ -275,11 +280,13 @@ struct Layer {
 };
 
 struct Runner {
+    struct Placement { const GgufTensor* t; uint64_t off; };
     Gguf g;
     std::unique_ptr<Tokenizer> tok;
-    int ctx = 4096;
+    int local_window = 2048;
+    int local_cap = 4096;
+    int ctx = 8192;
     int E = 0, FF = 0, NQ = 0, NKV = 0, D = 0, V = 0, L = 0;
-    int local_cap = 2048;
     float eps = 1e-5f;
     float attn_scale = 0.0f;
 
@@ -291,27 +298,78 @@ struct Runner {
     const float* output_norm = nullptr;
 
     void* kv_arena = nullptr;
-    std::vector<__half*> kcache, vcache;
+    std::vector<int8_t*> kcache, vcache;
+    std::vector<float*> kscale, vscale;
     std::vector<int> kcap;
+    // Multi-slot KV partitioning: slot s lives at byte offset s * kv_slot_stride
+    // from the slot-0 pointers above.
+    int num_slots = 1;
+    int slot_ctx = 0;
+    uint64_t kv_slot_stride = 0;
 
     float *d_embed = nullptr, *d_resid_a = nullptr, *d_resid_b = nullptr;
     float *d_norm = nullptr, *d_norm2 = nullptr;
     float *d_q = nullptr, *d_k = nullptr, *d_v = nullptr;
     float *d_gate = nullptr, *d_attn = nullptr, *d_gated = nullptr, *d_o = nullptr;
-    float *d_post = nullptr, *d_post2 = nullptr, *d_ffn_inp = nullptr;
+    float *d_ffn_inp = nullptr;
     float *d_fg = nullptr, *d_fu = nullptr, *d_fa = nullptr, *d_fo = nullptr;
     float *d_logits = nullptr;
     int8_t* d_xq = nullptr;
     float* d_xd = nullptr;
     float *d_cos = nullptr, *d_sin = nullptr;
 
+    // GPU sampling buffers.
+    int* d_sample_id = nullptr;
+    float* d_sample_val = nullptr;
+    float* d_argmax_scratch = nullptr;
+    int* d_topk_ids = nullptr;
+    float* d_topk_vals = nullptr;
+
+    // Batched prefill buffers.
+    static constexpr int kMaxBatch = 64;
+    static constexpr int kMaxVerify = 8;
+    int* d_b_tokens = nullptr;
+    int* h_ctl_pinned = nullptr;
+    int* h_sample_pinned = nullptr;
+    int* h_tok_ring = nullptr;
+    int tok_ring_slots = 0;
+    int tok_ring_pos = 0;
+    float* d_b_resid[2] = {nullptr, nullptr};
+    __half* d_b_act_h = nullptr;
+    float *d_b_q = nullptr, *d_b_k = nullptr, *d_b_v = nullptr;
+    float *d_b_gate = nullptr, *d_b_attn = nullptr, *d_b_o = nullptr;
+    float *d_b_fg = nullptr, *d_b_fu = nullptr;
+    __half *d_b_gated_h = nullptr, *d_b_ff_h = nullptr;
+    float* d_b_logits = nullptr;
+    int8_t* d_b_xq = nullptr;
+    float* d_b_xd = nullptr;
+    int* d_b_xsum = nullptr;
+    int* d_dec_tokens = nullptr;
+    int* d_dec_positions = nullptr;
+    int* d_dec_slots = nullptr;
+
     std::vector<float> hlog;
     int pos = 0;
+
+    // Prefix KV cache state: kv_ids[0..kv_len-1] valid in KV cache.
+    std::vector<int> kv_ids;
+    int kv_len = 0;
+    int logits_pos = -1;
+
+    // Upload staging buffers (pinned host memory).
+    void* pin_buf[4] = {nullptr, nullptr, nullptr, nullptr};
+    cudaEvent_t pin_ev[4] = {nullptr, nullptr, nullptr, nullptr};
+    int pin_next = 0;
 
     cudaStream_t stream = nullptr;
     int* d_ctl = nullptr;               // [token, position]
     cudaGraphExec_t graph_exec = nullptr;
+    std::vector<cudaGraphExec_t> graph_exec_slots;
+    int active_kv_slot = 0;
     bool use_graph = true;
+    int spec_lookahead = 4;
+    int spec_min_ngram = 5;
+    int prefill_chunk = kMaxBatch;
 
     const DevTensor& dev(const char* name) {
         auto it = dt.find(name);
@@ -352,26 +410,90 @@ struct Runner {
 
     void upload_q4k(void* dst, const uint8_t* src, uint64_t nbytes) {
         const size_t nblocks = size_t(nbytes / 144);
-        const size_t chunk_blocks = (64ull << 20) / 144; // ~466k blocks, 64 MiB
-        const size_t chunk_bytes = chunk_blocks * 144;
-        void* stage = nullptr;
-        CK(cudaHostAlloc(&stage, chunk_bytes, cudaHostAllocDefault));
-
+        const size_t chunk_blocks = (32ull << 20) / 144; // ~233k blocks / 32 MiB
         size_t done = 0;
         while (done < nblocks) {
             const size_t nb = std::min(chunk_blocks, nblocks - done);
             const size_t bytes = nb * 144;
-            std::memcpy(stage, src + done * 144, bytes);
-            copy_block_ranges(nullptr, static_cast<uint8_t*>(stage), nb);
-            CK(cudaMemcpyAsync(static_cast<uint8_t*>(dst) + done * 144, stage, bytes,
-                               cudaMemcpyHostToDevice, 0));
-            CK(cudaStreamSynchronize(0));
+            const int bi = pin_next & 3;
+            if (pin_next >= 4) CK(cudaEventSynchronize(pin_ev[bi]));
+            ++pin_next;
+            std::memcpy(pin_buf[bi], src + done * 144, bytes);
+            uint8_t* dp = static_cast<uint8_t*>(dst) + done * 144;
+            CK(cudaMemcpyAsync(dp, pin_buf[bi], bytes, cudaMemcpyHostToDevice, 0));
+            q4k_repack_device_launch(reinterpret_cast<Q4KBlock*>(dp), nb, 0);
+            CK(cudaEventRecord(pin_ev[bi], 0));
             done += nb;
         }
-        CK(cudaFreeHost(stage));
     }
 
-    void load(const char* model_path, int ctx_, bool do_upload = true) {
+    void upload_q4k_all(const std::vector<Placement>& placements) {
+        const size_t chunk_bytes = ((32ull << 20) / 144) * 144;
+        for (int i = 0; i < 4; ++i) {
+            CK(cudaHostAlloc(&pin_buf[i], chunk_bytes, cudaHostAllocDefault));
+            CK(cudaEventCreateWithFlags(&pin_ev[i], cudaEventDisableTiming));
+        }
+        // First copy all F32 tensors using a single pinned staging buffer.
+        const uint64_t f32_total = [&]() {
+            uint64_t s = 0;
+            for (auto& kv : g.tensors) if (kv.second.type == 0) s += kv.second.nbytes;
+            return s;
+        }();
+        if (f32_total > 0) {
+            void* fbuf = nullptr;
+            CK(cudaHostAlloc(&fbuf, std::max<uint64_t>(f32_total, 4096), cudaHostAllocDefault));
+            uint64_t off = 0;
+            for (auto& p : placements) {
+                const GgufTensor& t = *p.t;
+                if (t.type != 0) continue;
+                std::memcpy(static_cast<uint8_t*>(fbuf) + off, g.data(t), t.nbytes);
+                off += t.nbytes;
+            }
+            off = 0;
+            for (auto& p : placements) {
+                const GgufTensor& t = *p.t;
+                if (t.type != 0) continue;
+                uint8_t* dp = static_cast<uint8_t*>(weight_arena) + p.off;
+                CK(cudaMemcpyAsync(dp, static_cast<uint8_t*>(fbuf) + off, t.nbytes,
+                                   cudaMemcpyHostToDevice, 0));
+                off += t.nbytes;
+            }
+            CK(cudaStreamSynchronize(0));
+            CK(cudaFreeHost(fbuf));
+        }
+        size_t qi = 0;
+        auto tu0 = std::chrono::steady_clock::now();
+        for (auto& p : placements) {
+            const GgufTensor& t = *p.t;
+            DevTensor d;
+            d.ptr = static_cast<uint8_t*>(weight_arena) + p.off;
+            d.nbytes = t.nbytes;
+            d.type = t.type;
+            d.ne0 = t.ne0; d.ne1 = t.ne1;
+            if (t.type == 12) {
+                upload_q4k(d.ptr, g.data(t), t.nbytes);
+                if ((++qi % 50) == 0) {
+                    double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tu0).count();
+                    std::printf("  uploaded %zu Q4_K tensors (%.1f s)\n", qi, sec);
+                    std::fflush(stdout);
+                }
+            }
+            dt.emplace(t.name, d);
+        }
+        CK(cudaStreamSynchronize(0));
+        double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tu0).count();
+        std::printf("weights uploaded in %.1f s\n", sec);
+        std::fflush(stdout);
+        for (int i = 0; i < 4; ++i) {
+            CK(cudaEventDestroy(pin_ev[i]));
+            pin_ev[i] = nullptr;
+            CK(cudaFreeHost(pin_buf[i]));
+            pin_buf[i] = nullptr;
+        }
+    }
+
+    void load(const char* model_path, int ctx_, bool do_upload = true,
+              int max_seqs_ = 1, int slot_ctx_arg = 0) {
         ctx = ctx_;
         auto t0 = std::chrono::steady_clock::now();
         g.load(model_path);
@@ -379,14 +501,17 @@ struct Runner {
         L = g.n_layer; E = g.n_embd; FF = g.n_ff;
         NQ = g.n_head; NKV = g.n_head_kv; D = g.n_embd_head; V = g.n_vocab;
         eps = g.rms_eps;
-        local_cap = g.n_swa;
+        local_window = g.n_swa;
+        // Physical ring capacity must exceed window + max batch chunk so a
+        // batch append cannot overwrite KV still needed by earlier queries.
+        local_cap = 1;
+        while (local_cap < local_window + kMaxBatch) local_cap <<= 1;
         attn_scale = 1.0f / std::sqrt(float(D));
         if (NQ != 32 || NKV != 2 || D != 128 || E != 6656 || FF != 19968 || L != 52) {
             std::fprintf(stderr, "unexpected model geometry\n"); std::exit(1);
         }
 
         // Device arena layout.
-        struct Placement { const GgufTensor* t; uint64_t off; };
         std::vector<Placement> placements;
         placements.reserve(g.tensors.size());
         uint64_t total = 0;
@@ -406,30 +531,7 @@ struct Runner {
         CK(cudaMalloc(&weight_arena, total));
 
         if (do_upload) {
-            size_t qi = 0;
-            auto tu0 = std::chrono::steady_clock::now();
-            for (auto& p : placements) {
-                const GgufTensor& t = *p.t;
-                DevTensor d;
-                d.ptr = static_cast<uint8_t*>(weight_arena) + p.off;
-                d.nbytes = t.nbytes;
-                d.type = t.type;
-                d.ne0 = t.ne0; d.ne1 = t.ne1;
-                if (t.type == 12) {
-                    upload_q4k(d.ptr, g.data(t), t.nbytes);
-                    if ((++qi % 50) == 0) {
-                        double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tu0).count();
-                        std::printf("  uploaded %zu Q4_K tensors (%.1f s)\n", qi, sec);
-                        std::fflush(stdout);
-                    }
-                } else {
-                    CK(cudaMemcpy(d.ptr, g.data(t), t.nbytes, cudaMemcpyHostToDevice));
-                }
-                dt.emplace(t.name, d);
-            }
-            double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tu0).count();
-            std::printf("weights uploaded in %.1f s\n", sec);
-            std::fflush(stdout);
+            upload_q4k_all(placements);
         } else {
             // Skeleton descriptors for dry runs.
             for (auto& p : placements) {
@@ -467,27 +569,97 @@ struct Runner {
             ly.swa = g.swa_pattern[l] != 0;
         }
 
-        // KV cache: local layers keep n_swa tokens, global layers keep ctx.
-        std::vector<uint64_t> koff(L), voff(L);
-        uint64_t kv_total = 0;
-        kcache.resize(L); vcache.resize(L); kcap.resize(L);
-        for (int l = 0; l < L; ++l) {
-            const int cap = layers[l].swa ? local_cap : ctx;
-            kcap[l] = cap;
-            const uint64_t bytes = uint64_t(NKV) * cap * D * sizeof(__half);
-            koff[l] = align_up(kv_total, 256); kv_total = koff[l] + bytes;
-            voff[l] = align_up(kv_total, 256); kv_total = voff[l] + bytes;
-        }
+        // KV cache (INT8 + per-head-per-token scales): local layers keep n_swa
+        // tokens (ring), global layers keep slot_ctx tokens. One full replica
+        // per concurrent sequence slot, all contiguous in one arena.
+        kcache.resize(L); vcache.resize(L); kscale.resize(L); vscale.resize(L);
+        kcap.resize(L);
+        std::vector<uint64_t> koff(L), voff(L), ksoff(L), vsoff(L);
+        auto build_kv_layout = [&](int sc) -> uint64_t {
+            uint64_t tot = 0;
+            for (int l = 0; l < L; ++l) {
+                const int cap = layers[l].swa ? local_cap : sc;
+                kcap[l] = cap;
+                const uint64_t bytes = uint64_t(NKV) * cap * D * sizeof(int8_t);
+                const uint64_t scbytes = uint64_t(NKV) * cap * sizeof(float);
+                koff[l] = align_up(tot, 256); tot = koff[l] + bytes;
+                voff[l] = align_up(tot, 256); tot = voff[l] + bytes;
+                ksoff[l] = align_up(tot, 256); tot = ksoff[l] + scbytes;
+                vsoff[l] = align_up(tot, 256); tot = vsoff[l] + scbytes;
+            }
+            return tot;
+        };
+
         CK(cudaMemGetInfo(&free_b, &total_b));
-        std::printf("VRAM after weights: free=%.1f MiB; KV cache=%.1f MiB\n",
-                    free_b / 1048576.0, kv_total / 1048576.0);
-        if (kv_total + (64ull << 20) > free_b) {
-            std::fprintf(stderr, "not enough VRAM for KV cache at ctx=%d\n", ctx); std::exit(1);
+        int slots = std::max(1, max_seqs_);
+        if (slots > kMaxVerify) {
+            std::fprintf(stderr, "warning: --max-seqs %d exceeds supported %d; clamping\n",
+                         slots, kMaxVerify);
+            slots = kMaxVerify;
         }
-        CK(cudaMalloc(&kv_arena, kv_total));
+        int chosen_sc = ctx;
+        uint64_t kv_total = 0;
+        bool kv_fit = false;
+        const uint64_t kv_margin = 64ull << 20;
+        while (slots >= 1) {
+            if (slot_ctx_arg > 0) {
+                chosen_sc = std::min(ctx, std::max(1, slot_ctx_arg));
+                kv_total = build_kv_layout(chosen_sc);
+                if (kv_total * uint64_t(slots) + kv_margin <= free_b) { kv_fit = true; break; }
+            } else {
+                const int min_sc = std::min(ctx, 1024);
+                int sc = ctx;
+                for (;;) {
+                    kv_total = build_kv_layout(sc);
+                    if (kv_total * uint64_t(slots) + kv_margin <= free_b) {
+                        chosen_sc = sc; kv_fit = true; break;
+                    }
+                    if (sc <= min_sc) break;
+                    const int nsc = std::max(min_sc, sc / 2);
+                    if (nsc == sc) break;
+                    sc = nsc;
+                }
+                if (kv_fit) break;
+            }
+            if (slots == 1) break;
+            std::fprintf(stderr,
+                         "VRAM: %.1f MiB free after weights is not enough for %d slots "
+                         "of INT8 KV; reducing concurrent slots to %d\n",
+                         free_b / 1048576.0, slots, slots - 1);
+            --slots;
+        }
+        kv_total = build_kv_layout(chosen_sc);
+        if (!kv_fit) {
+            std::fprintf(stderr,
+                         "not enough VRAM for KV cache: need %.1f MiB + margin, free %.1f MiB "
+                         "(ctx=%d slots=%d slot_ctx=%d)\n",
+                         kv_total * uint64_t(slots) / 1048576.0, free_b / 1048576.0,
+                         ctx, slots, chosen_sc);
+            std::exit(1);
+        }
+        num_slots = slots;
+        slot_ctx = chosen_sc;
+        kv_slot_stride = align_up(kv_total, 256);
+        const uint64_t kv_arena_bytes = kv_slot_stride * uint64_t(num_slots);
+        std::printf("VRAM after weights: free=%.1f MiB; KV plan: slots=%d/%d slot_ctx=%d "
+                    "(model ctx=%d) per-slot INT8 KV=%.1f MiB total=%.1f MiB\n",
+                    free_b / 1048576.0, num_slots, max_seqs_, slot_ctx, ctx,
+                    kv_total / 1048576.0, kv_arena_bytes / 1048576.0);
+        if (slot_ctx < ctx) {
+            std::printf("note: per-slot context reduced to %d to fit %d concurrent sequence(s) "
+                        "in VRAM\n", slot_ctx, num_slots);
+        }
+        if (num_slots < std::min(max_seqs_, kMaxVerify)) {
+            std::printf("note: using %d concurrent sequence slot(s) (requested %d)\n",
+                        num_slots, max_seqs_);
+        }
+        CK(cudaMalloc(&kv_arena, kv_arena_bytes));
         for (int l = 0; l < L; ++l) {
-            kcache[l] = reinterpret_cast<__half*>(static_cast<uint8_t*>(kv_arena) + koff[l]);
-            vcache[l] = reinterpret_cast<__half*>(static_cast<uint8_t*>(kv_arena) + voff[l]);
+            uint8_t* base = static_cast<uint8_t*>(kv_arena);
+            kcache[l] = reinterpret_cast<int8_t*>(base + koff[l]);
+            vcache[l] = reinterpret_cast<int8_t*>(base + voff[l]);
+            kscale[l] = reinterpret_cast<float*>(base + ksoff[l]);
+            vscale[l] = reinterpret_cast<float*>(base + vsoff[l]);
         }
 
         auto allocf = [&](size_t n) { float* p = nullptr; CK(cudaMalloc(&p, n * sizeof(float))); return p; };
@@ -503,8 +675,6 @@ struct Runner {
         d_attn = allocf(NQ * D);
         d_gated = allocf(NQ * D);
         d_o = allocf(E);
-        d_post = allocf(E);
-        d_post2 = allocf(E);
         d_ffn_inp = allocf(E);
         d_fg = allocf(FF);
         d_fu = allocf(FF);
@@ -516,6 +686,41 @@ struct Runner {
         CK(cudaMalloc(&d_xd, size_t(FF / 32) * sizeof(float)));
         CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         CK(cudaMalloc(&d_ctl, 2 * sizeof(int)));
+        CK(cudaHostAlloc(&h_ctl_pinned, 2 * sizeof(int), cudaHostAllocDefault));
+        CK(cudaHostAlloc(&h_sample_pinned, sizeof(int), cudaHostAllocDefault));
+        CK(cudaMalloc(&d_sample_id, sizeof(int)));
+        CK(cudaMalloc(&d_sample_val, sizeof(float)));
+        CK(cudaMalloc(&d_argmax_scratch, 2 * 256 * sizeof(float)));
+        CK(cudaMalloc(&d_topk_ids, 256 * sizeof(int)));
+        CK(cudaMalloc(&d_topk_vals, 256 * sizeof(float)));
+        {
+            auto alloc_h = [&](size_t n) { __half* p = nullptr; CK(cudaMalloc(&p, n * sizeof(__half))); return p; };
+            const int T = kMaxBatch;
+            d_b_resid[0] = allocf(size_t(T) * E);
+            d_b_resid[1] = allocf(size_t(T) * E);
+            d_b_act_h = alloc_h(size_t(T) * E);
+            d_b_q = allocf(size_t(T) * NQ * D);
+            d_b_k = allocf(size_t(T) * NKV * D);
+            d_b_v = allocf(size_t(T) * NKV * D);
+            d_b_gate = allocf(size_t(T) * NQ * D);
+            d_b_attn = allocf(size_t(T) * NQ * D);
+            d_b_gated_h = alloc_h(size_t(T) * NQ * D);
+            d_b_o = allocf(size_t(T) * E);
+            d_b_fg = allocf(size_t(T) * FF);
+            d_b_fu = allocf(size_t(T) * FF);
+            d_b_ff_h = alloc_h(size_t(T) * FF);
+            d_b_logits = allocf(size_t(kMaxVerify) * V);
+            CK(cudaMalloc(&d_b_tokens, size_t(kMaxBatch) * sizeof(int)));
+            CK(cudaMalloc(&d_b_xq, size_t(kMaxVerify) * FF));
+            CK(cudaMalloc(&d_b_xd, size_t(kMaxVerify) * (FF / 32) * sizeof(float)));
+            CK(cudaMalloc(&d_b_xsum, size_t(kMaxVerify) * (FF / 8) * sizeof(int)));
+            CK(cudaMalloc(&d_dec_tokens, size_t(kMaxVerify) * sizeof(int)));
+            CK(cudaMalloc(&d_dec_positions, size_t(kMaxVerify) * sizeof(int)));
+            CK(cudaMalloc(&d_dec_slots, size_t(kMaxVerify) * sizeof(int)));
+            tok_ring_slots = ctx / kMaxBatch + 128;
+            CK(cudaHostAlloc(&h_tok_ring, size_t(tok_ring_slots) * kMaxBatch * sizeof(int),
+                             cudaHostAllocDefault));
+        }
 
         // RoPE cache (local layers only).
         const int half = g.rope_dim / 2;
@@ -538,14 +743,21 @@ struct Runner {
 
         CK(cudaDeviceSynchronize());
 
+        graph_exec_slots.assign(size_t(num_slots), nullptr);
         if (use_graph) {
-            std::printf("capturing CUDA graph...\n");
+            std::printf("capturing CUDA graph (%d slot%s)...\n", num_slots,
+                        num_slots == 1 ? "" : "s");
             std::fflush(stdout);
-            if (capture_graph()) {
-                std::printf("CUDA graph captured (%d layers)\n", L);
-            } else {
-                std::printf("CUDA graph capture unavailable; using direct launches\n");
+            bool all_ok = true;
+            for (int s = 0; s < num_slots; ++s) {
+                if (capture_graph_slot(s, graph_exec_slots[size_t(s)])) {
+                    if (s == 0) graph_exec = graph_exec_slots[0];
+                } else {
+                    all_ok = false;
+                }
             }
+            if (all_ok) std::printf("CUDA graph captured (%d layers x %d slots)\n", L, num_slots);
+            else std::printf("CUDA graph capture unavailable; using direct launches\n");
             std::fflush(stdout);
         }
 
@@ -560,10 +772,9 @@ struct Runner {
         const int* d_pos = d_ctl + 1;
 
         embed_q4k_f32_launch(w_emb, d_token, E, d_embed, stream);
-        // Initial embedding RMSNorm without gamma -> residual stream.
-        rmsnorm_f32_launch(d_embed, nullptr, d_resid_a, 1, E, eps, stream);
-        // Prepare layer-0 pre-attention norm + Q8_1 quantization.
-        rmsnorm_f32_quant_launch(d_resid_a, layers[0].an, d_norm, d_xq, d_xd, E, eps, stream);
+        // Initial embedding RMSNorm (no gamma) -> resid, then layer-0 norm+quant.
+        embed_norm_prenorm_quant_launch(d_embed, layers[0].an, d_resid_a, nullptr,
+                                        d_xq, d_xd, E, eps, stream);
 
         float* resid = d_resid_a;
         float* other = d_resid_b;
@@ -579,28 +790,31 @@ struct Runner {
                 ly.wgate, d_gate, NQ * D,
                 d_xq, d_xd, E, stream);
 
-            // Fused per-head QK RMSNorm + optional local-layer RoPE.
-            qk_norm_rope_f32_launch(d_q, d_k, ly.qn, ly.kn, d_cos, d_sin, d_pos,
-                                    NQ, NKV, D, g.rope_dim, ly.swa ? 1 : 0,
-                                    eps, stream);
-
             const int cap = kcap[l];
-            kv_append_f16_launch(d_k, d_v, kcache[l], vcache[l], d_pos,
-                                 ly.swa ? 1 : 0, NKV, D, cap, stream);
+            int8_t* kcl = kcache_slot(l, active_kv_slot);
+            int8_t* vcl = vcache_slot(l, active_kv_slot);
+            float* ksl = kscale_slot(l, active_kv_slot);
+            float* vsl = vscale_slot(l, active_kv_slot);
+            // Fused K/V per-head norm + RoPE + INT8 KV append.
+            kv_norm_rope_append_i8_launch(d_k, d_v, ly.kn, d_cos, d_sin, d_pos,
+                                          ly.swa ? 1 : 0, g.rope_dim,
+                                          ly.swa ? 1 : 0, NKV, D, cap, eps,
+                                          kcl, vcl, ksl, vsl,
+                                          stream);
 
-            attn_decode_f16_launch(d_q, kcache[l], vcache[l], d_attn, d_pos,
-                                   NQ, NKV, D, cap, ly.swa ? 1 : 0,
-                                   attn_scale, stream);
+            // Fused Q norm+RoPE + split-K attention + output gate + Q8 quantize.
+            attn_decode_gated_i8_launch(d_q, d_gate, ly.qn, d_cos, d_sin,
+                                        kcl, vcl, ksl, vsl,
+                                        d_xq, d_xd, d_pos, ly.swa ? 1 : 0, g.rope_dim,
+                                        NQ, NKV, D, cap, ly.swa ? 1 : 0,
+                                        local_window, attn_scale, eps, stream);
 
-            // attn_out * sigmoid(gate), then quantize for wo.
-            sigmoid_mul_quant_f32_launch(d_attn, d_gate, d_gated, d_xq, d_xd,
-                                         NQ * D, stream);
             gemv_q4k_f32_q8_launch(ly.wo, d_xq, d_xd, d_o, E, NQ * D, stream);
 
-            // Post-attention norm (eps 1e-8), residual add, pre-FFN norm + quant.
-            rmsnorm_f32_launch(d_o, ly.pan, d_post, 1, E, 1e-8f, stream);
-            add_rmsnorm_f32_quant_launch(resid, d_post, ly.fn, d_ffn_inp, d_norm2,
-                                         d_xq, d_xd, E, eps, stream);
+            // Fused: post-attn norm + residual add + pre-FFN norm + quant.
+            postnorm_add_rmsnorm_quant_launch(resid, d_o, ly.pan, ly.fn,
+                                              d_ffn_inp, nullptr, d_xq, d_xd,
+                                              E, 1e-8f, eps, stream);
 
             // Fused FFN gate+up projections, SwiGLU + quant, down projection.
             gemv_q4k_f32_q8_multi_launch(
@@ -612,46 +826,460 @@ struct Runner {
             swiglu_quant_f32_launch(d_fg, d_fu, d_fa, d_xq, d_xd, FF, stream);
             gemv_q4k_f32_q8_launch(ly.wfd, d_xq, d_xd, d_fo, E, FF, stream);
 
-            // Post-FFN norm (eps 1e-8); then fused add + next norm + quant.
-            rmsnorm_f32_launch(d_fo, ly.pfn, d_post2, 1, E, 1e-8f, stream);
+            // Fused: post-FFN norm + residual add + next pre-attn norm + quant.
             const float* next_gamma = (l == L - 1) ? output_norm : layers[l + 1].an;
-            add_rmsnorm_f32_quant_launch(d_ffn_inp, d_post2, next_gamma, other, d_norm,
-                                         d_xq, d_xd, E, eps, stream);
+            postnorm_add_rmsnorm_quant_launch(d_ffn_inp, d_fo, ly.pfn, next_gamma,
+                                              other, nullptr, d_xq, d_xd,
+                                              E, 1e-8f, eps, stream);
             std::swap(resid, other);
         }
 
         // d_xq/d_xd already hold final output_norm(x) quantized to Q8_1.
         gemv_q4k_f32_q8_launch(w_out, d_xq, d_xd, d_logits, V, E, stream);
-        finalize_logits_launch(d_logits, V, g.logit_scale, g.logit_softcap, stream);
+        finalize_logits_argmax_launch(d_logits, V, g.logit_scale, g.logit_softcap,
+                                      d_sample_id, d_sample_val, d_argmax_scratch,
+                                      256, stream);
     }
 
-    bool capture_graph() {
+    bool capture_graph_slot(int slot, cudaGraphExec_t& out_exec) {
         int ctl[2] = {0, 0};
         CK(cudaMemcpy(d_ctl, ctl, sizeof(ctl), cudaMemcpyHostToDevice));
+        active_kv_slot = slot;
         cudaError_t e = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
-        if (e != cudaSuccess) { cudaGetLastError(); return false; }
+        if (e != cudaSuccess) { cudaGetLastError(); active_kv_slot = 0; return false; }
         forward_kernels();
         cudaGraph_t graph = nullptr;
         e = cudaStreamEndCapture(stream, &graph);
+        active_kv_slot = 0;
         if (e != cudaSuccess) { cudaGetLastError(); return false; }
-        e = cudaGraphInstantiate(&graph_exec, graph, 0);
+        e = cudaGraphInstantiate(&out_exec, graph, 0);
         cudaGraphDestroy(graph);
-        if (e != cudaSuccess) { cudaGetLastError(); graph_exec = nullptr; return false; }
+        if (e != cudaSuccess) { cudaGetLastError(); out_exec = nullptr; return false; }
+        if (slot == 0) graph_exec = out_exec;
         return true;
     }
 
-    bool forward(int token, int position) {
-        if (position >= ctx) { std::fprintf(stderr, "context overflow pos=%d ctx=%d\n", position, ctx); return false; }
-        int ctl[2] = {token, position};
-        CK(cudaMemcpyAsync(d_ctl, ctl, sizeof(ctl), cudaMemcpyHostToDevice, stream));
+    bool capture_graph() {
+        cudaGraphExec_t ge = nullptr;
+        return capture_graph_slot(0, ge);
+    }
+
+    int8_t* kcache_slot(int l, int s) const {
+        return kcache[l] + static_cast<size_t>(s) * static_cast<size_t>(kv_slot_stride);
+    }
+    int8_t* vcache_slot(int l, int s) const {
+        return vcache[l] + static_cast<size_t>(s) * static_cast<size_t>(kv_slot_stride);
+    }
+    float* kscale_slot(int l, int s) const {
+        return reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(kscale[l]) +
+                                        static_cast<size_t>(s) * static_cast<size_t>(kv_slot_stride));
+    }
+    float* vscale_slot(int l, int s) const {
+        return reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(vscale[l]) +
+                                        static_cast<size_t>(s) * static_cast<size_t>(kv_slot_stride));
+    }
+
+    bool prefill_batch(const int* tokens, int T, int pos0, bool compute_last,
+                       bool compute_all = false, int kv_slot = 0) {
+        const int lim_ctx = slot_ctx > 0 ? slot_ctx : ctx;
+        if (T <= 0 || T > kMaxBatch || pos0 < 0 || pos0 + T > lim_ctx) return false;
+        if (kv_slot < 0 || kv_slot >= num_slots) return false;
+        if (compute_all && T > kMaxVerify) return false;
+        const int ring_slot = tok_ring_pos++ % tok_ring_slots;
+        int* htok = h_tok_ring + static_cast<size_t>(ring_slot) * kMaxBatch;
+        std::memcpy(htok, tokens, size_t(T) * sizeof(int));
+        CK(cudaMemcpyAsync(d_b_tokens, htok, size_t(T) * sizeof(int),
+                           cudaMemcpyHostToDevice, stream));
+       
+        const bool use_dp4a = (T <= kMaxVerify);
+        auto gemm4 = [&](const Q4KBlock* w0, float* y0, int n0,
+                         const Q4KBlock* w1, float* y1, int n1,
+                         const Q4KBlock* w2, float* y2, int n2,
+                         const Q4KBlock* w3, float* y3, int n3,
+                         const __half* xh, int Kt) {
+            if (use_dp4a) {
+                quantize_q8_1_f16_rows_launch(xh, d_b_xq, d_b_xd, d_b_xsum, T, Kt, stream);
+                if (T <= 4) {
+                    gemm_q4k_f32_q8_tr_launch(w0, y0, n0, w1, y1, n1, w2, y2, n2,
+                                              w3, y3, n3, d_b_xq, d_b_xd, T, Kt, stream);
+                } else {
+                    gemm_q4k_f32_q8_batched_launch(w0, y0, n0, w1, y1, n1, w2, y2, n2,
+                                                   w3, y3, n3, d_b_xq, d_b_xd, d_b_xsum,
+                                                   T, Kt, stream);
+                }
+            } else {
+                gemm_q4k_f32_half_wmma_launch(w0, y0, n0, w1, y1, n1, w2, y2, n2,
+                                              w3, y3, n3, xh, T, Kt, stream);
+            }
+        };
+        embed_q4k_rows_launch(w_emb, d_b_tokens, T, E, d_b_resid[0], stream);
+        rmsnorm_f32_launch(d_b_resid[0], nullptr, d_b_resid[0], T, E, eps, stream);
+        rmsnorm_f32_to_f16_rows_launch(d_b_resid[0], layers[0].an, d_b_act_h,
+                                       T, E, eps, stream);
+        float* resid = d_b_resid[0];
+        float* other = d_b_resid[1];
+        for (int l = 0; l < L; ++l) {
+            const Layer& ly = layers[l];
+            gemm4(ly.wq, d_b_q, NQ * D,
+                  ly.wk, d_b_k, NKV * D,
+                  ly.wv, d_b_v, NKV * D,
+                  ly.wgate, d_b_gate, NQ * D,
+                  d_b_act_h, E);
+            qk_norm_rope_rows_f32_launch(d_b_q, d_b_k, ly.qn, ly.kn, d_cos, d_sin,
+                                         pos0, T, NQ, NKV, D, g.rope_dim,
+                                         ly.swa ? 1 : 0, eps, stream);
+            const int cap = ly.swa ? local_cap : lim_ctx;
+            int8_t* skc = kcache_slot(l, kv_slot);
+            int8_t* svc = vcache_slot(l, kv_slot);
+            float* sks = kscale_slot(l, kv_slot);
+            float* svs = vscale_slot(l, kv_slot);
+            kv_append_i8_rows_launch(d_b_k, d_b_v, skc, svc, sks, svs, pos0, T,
+                                     ly.swa ? 1 : 0, NKV, D, cap, stream);
+            if (compute_all && T >= 2 && T <= kMaxVerify) {
+                attn_prefill_i8_split_launch(d_b_q, skc, svc, sks, svs,
+                                             d_b_attn, pos0, T, NQ, NKV, D, cap,
+                                             ly.swa ? 1 : 0, local_window, attn_scale, stream);
+            } else {
+                attn_prefill_i8_launch(d_b_q, skc, svc, sks, svs,
+                                       d_b_attn, pos0, T, NQ, NKV, D, cap,
+                                       ly.swa ? 1 : 0, local_window, attn_scale, stream);
+            }
+            sigmoid_mul_f32_to_f16_launch(d_b_attn, d_b_gate, d_b_gated_h,
+                                          T * NQ * D, stream);
+            gemm4(ly.wo, d_b_o, E,
+                  nullptr, nullptr, 0, nullptr, nullptr, 0, nullptr, nullptr, 0,
+                  d_b_gated_h, NQ * D);
+            postnorm_add_rmsnorm_to_f16_rows_launch(
+                resid, d_b_o, ly.pan, ly.fn, other, d_b_act_h, T, E,
+                1e-8f, eps, stream);
+            gemm4(ly.wfg, d_b_fg, FF,
+                  ly.wfu, d_b_fu, FF,
+                  nullptr, nullptr, 0, nullptr, nullptr, 0,
+                  d_b_act_h, E);
+            swiglu_f32_to_f16_launch(d_b_fg, d_b_fu, d_b_ff_h, T * FF, stream);
+            gemm4(ly.wfd, d_b_o, E,
+                  nullptr, nullptr, 0, nullptr, nullptr, 0, nullptr, nullptr, 0,
+                  d_b_ff_h, FF);
+            const float* next_gamma = (l == L - 1) ? output_norm : layers[l + 1].an;
+            postnorm_add_rmsnorm_to_f16_rows_launch(
+                other, d_b_o, ly.pfn, next_gamma, resid, d_b_act_h, T, E,
+                1e-8f, eps, stream);
+        }
+        if (compute_all) {
+            quantize_q8_1_f16_rows_launch(d_b_act_h, d_b_xq, d_b_xd, d_b_xsum, T, E, stream);
+            if (T <= 4) {
+                gemm_q4k_f32_q8_tr_launch(
+                    w_out, d_b_logits, V,
+                    nullptr, nullptr, 0, nullptr, nullptr, 0, nullptr, nullptr, 0,
+                    d_b_xq, d_b_xd, T, E, stream);
+            } else {
+                gemm_q4k_f32_q8_batched_launch(
+                    w_out, d_b_logits, V,
+                    nullptr, nullptr, 0, nullptr, nullptr, 0, nullptr, nullptr, 0,
+                    d_b_xq, d_b_xd, d_b_xsum, T, E, stream);
+            }
+            finalize_logits_launch(d_b_logits, T * V, g.logit_scale, g.logit_softcap, stream);
+        } else if (compute_last) {
+            quantize_q8_1_f16_row_launch(d_b_act_h + static_cast<size_t>(T - 1) * E,
+                                         d_xq, d_xd, E, stream);
+            gemv_q4k_f32_q8_launch(w_out, d_xq, d_xd, d_logits, V, E, stream);
+            finalize_logits_argmax_launch(d_logits, V, g.logit_scale, g.logit_softcap,
+                                          d_sample_id, d_sample_val, d_argmax_scratch,
+                                          256, stream);
+        }
+        return true;
+    }
+
+    // One batched decode forward over T active sequences (T <= kMaxVerify).
+    // Each token t is written at positions[t] into KV slot slot_ids[t], and all
+    // T output logit rows are left in d_b_logits ([T][V], finalized).
+    bool decode_batch_step(const std::vector<int>& slot_ids,
+                           const std::vector<int>& tokens,
+                           const std::vector<int>& positions) {
+        const int T = int(tokens.size());
+        if (T <= 0 || T > kMaxVerify || T > kMaxBatch) return false;
+        if (int(slot_ids.size()) != T || int(positions.size()) != T) return false;
+        for (int t = 0; t < T; ++t) {
+            if (slot_ids[size_t(t)] < 0 || slot_ids[size_t(t)] >= num_slots) return false;
+            if (positions[size_t(t)] < 0 || positions[size_t(t)] >= slot_ctx) return false;
+        }
+        CK(cudaMemcpyAsync(d_dec_tokens, tokens.data(), size_t(T) * sizeof(int),
+                           cudaMemcpyHostToDevice, stream));
+        CK(cudaMemcpyAsync(d_dec_positions, positions.data(), size_t(T) * sizeof(int),
+                           cudaMemcpyHostToDevice, stream));
+        CK(cudaMemcpyAsync(d_dec_slots, slot_ids.data(), size_t(T) * sizeof(int),
+                           cudaMemcpyHostToDevice, stream));
+
+        auto gemm4 = [&](const Q4KBlock* w0, float* y0, int n0,
+                         const Q4KBlock* w1, float* y1, int n1,
+                         const Q4KBlock* w2, float* y2, int n2,
+                         const Q4KBlock* w3, float* y3, int n3,
+                         const __half* xh, int Kt) {
+            quantize_q8_1_f16_rows_launch(xh, d_b_xq, d_b_xd, d_b_xsum, T, Kt, stream);
+            if (T <= 4) {
+                gemm_q4k_f32_q8_tr_launch(w0, y0, n0, w1, y1, n1, w2, y2, n2,
+                                          w3, y3, n3, d_b_xq, d_b_xd, T, Kt, stream);
+            } else {
+                gemm_q4k_f32_q8_batched_launch(w0, y0, n0, w1, y1, n1, w2, y2, n2,
+                                               w3, y3, n3, d_b_xq, d_b_xd, d_b_xsum,
+                                               T, Kt, stream);
+            }
+        };
+        embed_q4k_rows_launch(w_emb, d_dec_tokens, T, E, d_b_resid[0], stream);
+        rmsnorm_f32_launch(d_b_resid[0], nullptr, d_b_resid[0], T, E, eps, stream);
+        rmsnorm_f32_to_f16_rows_launch(d_b_resid[0], layers[0].an, d_b_act_h,
+                                       T, E, eps, stream);
+        float* resid = d_b_resid[0];
+        float* other = d_b_resid[1];
+        for (int l = 0; l < L; ++l) {
+            const Layer& ly = layers[l];
+            gemm4(ly.wq, d_b_q, NQ * D,
+                  ly.wk, d_b_k, NKV * D,
+                  ly.wv, d_b_v, NKV * D,
+                  ly.wgate, d_b_gate, NQ * D,
+                  d_b_act_h, E);
+            qk_norm_rope_rows_pos_f32_launch(
+                d_b_q, d_b_k, ly.qn, ly.kn, d_cos, d_sin, d_dec_positions, T,
+                NQ, NKV, D, g.rope_dim, ly.swa ? 1 : 0, eps, stream);
+            const int cap = ly.swa ? local_cap : slot_ctx;
+            kv_append_i8_rows_slot_launch(
+                d_b_k, d_b_v, kcache[l], vcache[l], kscale[l], vscale[l],
+                d_dec_positions, d_dec_slots, T, ly.swa ? 1 : 0, NKV, D, cap,
+                static_cast<int64_t>(kv_slot_stride), stream);
+            attn_decode_batch_gated_i8_launch(
+                d_b_q, d_b_gate,
+                kcache[l], vcache[l], kscale[l], vscale[l],
+                d_b_gated_h, d_dec_positions, d_dec_slots, T,
+                NQ, NKV, D, cap, ly.swa ? 1 : 0, local_window, attn_scale,
+                static_cast<int64_t>(kv_slot_stride), stream);
+            gemm4(ly.wo, d_b_o, E,
+                  nullptr, nullptr, 0, nullptr, nullptr, 0, nullptr, nullptr, 0,
+                  d_b_gated_h, NQ * D);
+            postnorm_add_rmsnorm_to_f16_rows_launch(
+                resid, d_b_o, ly.pan, ly.fn, other, d_b_act_h, T, E,
+                1e-8f, eps, stream);
+            gemm4(ly.wfg, d_b_fg, FF,
+                  ly.wfu, d_b_fu, FF,
+                  nullptr, nullptr, 0, nullptr, nullptr, 0,
+                  d_b_act_h, E);
+            swiglu_f32_to_f16_launch(d_b_fg, d_b_fu, d_b_ff_h, T * FF, stream);
+            gemm4(ly.wfd, d_b_o, E,
+                  nullptr, nullptr, 0, nullptr, nullptr, 0, nullptr, nullptr, 0,
+                  d_b_ff_h, FF);
+            const float* next_gamma = (l == L - 1) ? output_norm : layers[l + 1].an;
+            postnorm_add_rmsnorm_to_f16_rows_launch(
+                other, d_b_o, ly.pfn, next_gamma, resid, d_b_act_h, T, E,
+                1e-8f, eps, stream);
+        }
+        quantize_q8_1_f16_rows_launch(d_b_act_h, d_b_xq, d_b_xd, d_b_xsum, T, E, stream);
+        if (T <= 4) {
+            gemm_q4k_f32_q8_tr_launch(
+                w_out, d_b_logits, V,
+                nullptr, nullptr, 0, nullptr, nullptr, 0, nullptr, nullptr, 0,
+                d_b_xq, d_b_xd, T, E, stream);
+        } else {
+            gemm_q4k_f32_q8_batched_launch(
+                w_out, d_b_logits, V,
+                nullptr, nullptr, 0, nullptr, nullptr, 0, nullptr, nullptr, 0,
+                d_b_xq, d_b_xd, d_b_xsum, T, E, stream);
+        }
+        finalize_logits_launch(d_b_logits, T * V, g.logit_scale, g.logit_softcap, stream);
+        // Synchronize here: the host-side inputs are pageable vectors and the
+        // caller immediately samples from d_b_logits.
+        CK(cudaStreamSynchronize(stream));
+        return true;
+    }
+
+    void note_kv_token(int token, int pos) {
+        if (pos < int(kv_ids.size())) kv_ids[size_t(pos)] = token;
+        else {
+            if (int(kv_ids.size()) < pos) kv_ids.resize(size_t(pos) + 1, -1);
+            kv_ids.push_back(token);
+        }
+        if (kv_len < pos + 1) kv_len = pos + 1;
+    }
+
+    void note_kv_tokens(const int* tokens, int T, int pos0) {
+        for (int t = 0; t < T; ++t) note_kv_token(tokens[t], pos0 + t);
+    }
+
+    bool batch_argmax(int T, std::vector<int>& ids) {
+        if (T <= 0 || T > kMaxVerify) return false;
+        argmax_rows_f32_launch(d_b_logits, T, V, d_topk_ids, d_topk_vals, stream);
+        ids.resize(size_t(T));
+        CK(cudaMemcpyAsync(ids.data(), d_topk_ids, size_t(T) * sizeof(int),
+                           cudaMemcpyDeviceToHost, stream));
+        CK(cudaStreamSynchronize(stream));
+        return true;
+    }
+
+    void bench_kernels() {
+        int ctl[2] = {1, 5};
+        CK(cudaMemcpy(d_ctl, ctl, sizeof(ctl), cudaMemcpyHostToDevice));
+        CK(cudaMemset(d_embed, 0x3F, size_t(E) * sizeof(float)));
+        quantize_q8_1_f32_launch(d_embed, d_xq, d_xd, E, stream);
+        CK(cudaStreamSynchronize(stream));
+        cudaEvent_t e0, e1;
+        CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+        auto bench = [&](const char* name, int iters, auto fn) {
+            for (int i = 0; i < 5; ++i) fn();
+            CK(cudaStreamSynchronize(stream));
+            CK(cudaEventRecord(e0, stream));
+            for (int i = 0; i < iters; ++i) fn();
+            CK(cudaEventRecord(e1, stream));
+            CK(cudaEventSynchronize(e1));
+            float ms = 0.0f; CK(cudaEventElapsedTime(&ms, e0, e1));
+            std::printf("BENCH %-24s %8.2f us\n", name, ms * 1000.0f / iters);
+        };
+        const Layer& l0 = layers[0];
+        const int cap = kcap[0];
+        bench("gemv QKV+gate", 50, [&]() {
+            gemv_q4k_f32_q8_multi_launch(l0.wq, d_q, NQ * D, l0.wk, d_k, NKV * D,
+                                         l0.wv, d_v, NKV * D, l0.wgate, d_gate, NQ * D,
+                                         d_xq, d_xd, E, stream);
+        });
+        bench("kv_norm_rope_append", 100, [&]() {
+            kv_norm_rope_append_i8_launch(d_k, d_v, l0.kn, d_cos, d_sin, d_ctl + 1,
+                                          1, g.rope_dim, 1, NKV, D, cap, eps,
+                                          kcache[0], vcache[0], kscale[0], vscale[0], stream);
+        });
+        bench("attn_decode_gated p5", 100, [&]() {
+            attn_decode_gated_i8_launch(d_q, d_gate, l0.qn, d_cos, d_sin,
+                                        kcache[0], vcache[0], kscale[0], vscale[0],
+                                        d_xq, d_xd, d_ctl + 1, 1, g.rope_dim,
+                                        NQ, NKV, D, cap, 1, local_window, attn_scale, eps, stream);
+        });
+        bench("gemv Wo", 100, [&]() {
+            gemv_q4k_f32_q8_launch(l0.wo, d_xq, d_xd, d_o, E, NQ * D, stream);
+        });
+        bench("postnorm attn", 100, [&]() {
+            postnorm_add_rmsnorm_quant_launch(d_resid_a, d_o, l0.pan, l0.fn,
+                                              d_ffn_inp, nullptr, d_xq, d_xd,
+                                              E, 1e-8f, eps, stream);
+        });
+        bench("gemv FFN gate+up", 50, [&]() {
+            gemv_q4k_f32_q8_multi_launch(l0.wfg, d_fg, FF, l0.wfu, d_fu, FF,
+                                         nullptr, nullptr, 0, nullptr, nullptr, 0,
+                                         d_xq, d_xd, E, stream);
+        });
+        bench("swiglu_quant", 100, [&]() {
+            swiglu_quant_f32_launch(d_fg, d_fu, d_fa, d_xq, d_xd, FF, stream);
+        });
+        bench("gemv down", 50, [&]() {
+            gemv_q4k_f32_q8_launch(l0.wfd, d_xq, d_xd, d_fo, E, FF, stream);
+        });
+        bench("postnorm ffn", 100, [&]() {
+            postnorm_add_rmsnorm_quant_launch(d_ffn_inp, d_fo, l0.pfn, layers[1].an,
+                                              d_resid_b, nullptr, d_xq, d_xd,
+                                              E, 1e-8f, eps, stream);
+        });
+        bench("gemv output", 20, [&]() {
+            gemv_q4k_f32_q8_launch(w_out, d_xq, d_xd, d_logits, V, E, stream);
+        });
+        bench("finalize", 100, [&]() {
+            finalize_logits_launch(d_logits, V, g.logit_scale, g.logit_softcap, stream);
+        });
+        bench("argmax", 100, [&]() {
+            argmax_f32_launch(d_logits, V, d_sample_id, d_sample_val, d_argmax_scratch, 256, stream);
+        });
+        // Long-context attention cost.
+        int longpos = 2047;
+        if (longpos < ctx) {
+            CK(cudaMemcpyAsync(d_ctl + 1, &longpos, sizeof(int), cudaMemcpyHostToDevice, stream));
+            CK(cudaStreamSynchronize(stream));
+            bench("attn_decode_gated p2047", 30, [&]() {
+                attn_decode_gated_i8_launch(d_q, d_gate, l0.qn, d_cos, d_sin,
+                                            kcache[0], vcache[0], kscale[0], vscale[0],
+                                            d_xq, d_xd, d_ctl + 1, 1, g.rope_dim,
+                                            NQ, NKV, D, cap, 1, local_window, attn_scale, eps, stream);
+            });
+        }
+        CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
+        std::fflush(stdout);
+    }
+
+    bool forward_launch(int token, int position) {
+        if (position < 0 || position >= ctx) {
+            std::fprintf(stderr, "context overflow pos=%d ctx=%d\n", position, ctx);
+            return false;
+        }
+        h_ctl_pinned[0] = token;
+        h_ctl_pinned[1] = position;
+        CK(cudaMemcpyAsync(d_ctl, h_ctl_pinned, 2 * sizeof(int),
+                           cudaMemcpyHostToDevice, stream));
         if (graph_exec) {
             CK(cudaGraphLaunch(graph_exec, stream));
         } else {
             forward_kernels();
         }
-        CK(cudaMemcpyAsync(hlog.data(), d_logits, size_t(V) * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        note_kv_token(token, position);
+        logits_pos = position;
+        return true;
+    }
+
+    bool forward_launch_slot(int slot, int token, int position) {
+        if (slot < 0 || slot >= num_slots) return false;
+        if (position < 0 || position >= slot_ctx) {
+            std::fprintf(stderr, "slot context overflow slot=%d pos=%d slot_ctx=%d\n",
+                         slot, position, slot_ctx);
+            return false;
+        }
+        h_ctl_pinned[0] = token;
+        h_ctl_pinned[1] = position;
+        CK(cudaMemcpyAsync(d_ctl, h_ctl_pinned, 2 * sizeof(int),
+                           cudaMemcpyHostToDevice, stream));
+        cudaGraphExec_t ge = (slot < int(graph_exec_slots.size())) ? graph_exec_slots[size_t(slot)] : nullptr;
+        if (ge) {
+            CK(cudaGraphLaunch(ge, stream));
+        } else {
+            active_kv_slot = slot;
+            forward_kernels();
+            active_kv_slot = 0;
+        }
+        return true;
+    }
+
+    bool sync_logits() {
+        CK(cudaMemcpyAsync(hlog.data(), d_logits, size_t(V) * sizeof(float),
+                           cudaMemcpyDeviceToHost, stream));
         CK(cudaStreamSynchronize(stream));
         return true;
+    }
+
+    bool forward(int token, int position) {
+        if (!forward_launch(token, position)) return false;
+        return sync_logits();
+    }
+
+    void truncate_kv(int len) {
+        if (len < 0) len = 0;
+        kv_len = len;
+        kv_ids.resize(size_t(len));
+        if (logits_pos >= len) logits_pos = -1;
+    }
+
+    // Copies the greedy token id already produced by the preceding forward graph
+    // launch or prefill_batch(compute_last=true) step: a single 4-byte D2H copy.
+    int sample_greedy_gpu_after_launch() {
+        CK(cudaMemcpyAsync(h_sample_pinned, d_sample_id, sizeof(int),
+                           cudaMemcpyDeviceToHost, stream));
+        CK(cudaStreamSynchronize(stream));
+        return *h_sample_pinned;
+    }
+
+    int sample_greedy_gpu() {
+        argmax_f32_launch(d_logits, V, d_sample_id, d_sample_val, d_argmax_scratch, 256, stream);
+        return sample_greedy_gpu_after_launch();
+    }
+
+    void topk_gpu(int k, std::vector<int>& ids, std::vector<float>& vals) {
+        ids.resize(size_t(k)); vals.resize(size_t(k));
+        topk_f32_launch(d_logits, V, k, d_topk_ids, d_topk_vals, stream);
+        CK(cudaMemcpyAsync(ids.data(), d_topk_ids, size_t(k) * sizeof(int),
+                           cudaMemcpyDeviceToHost, stream));
+        CK(cudaMemcpyAsync(vals.data(), d_topk_vals, size_t(k) * sizeof(float),
+                           cudaMemcpyDeviceToHost, stream));
+        CK(cudaStreamSynchronize(stream));
     }
 
     int argmax() const {
@@ -839,22 +1467,124 @@ static int sample_token(const std::vector<float>& logits, const GenParams& gp,
     return c[cut - 1].second;
 }
 
+static int sample_token_gpu_from(Runner& r, const float* logits_dev,
+                                 const GenParams& gp, std::mt19937_64& rng) {
+    if (gp.temperature <= 0.0f) {
+        argmax_f32_launch(logits_dev, r.V, r.d_sample_id, r.d_sample_val,
+                          r.d_argmax_scratch, 256, r.stream);
+        int id = 0;
+        CK(cudaMemcpyAsync(&id, r.d_sample_id, sizeof(int),
+                           cudaMemcpyDeviceToHost, r.stream));
+        CK(cudaStreamSynchronize(r.stream));
+        return id;
+    }
+    const int V = r.V;
+    const int k = (gp.top_k > 0 && gp.top_k < V) ? gp.top_k : V;
+    if (k > 256 || k >= V) {
+        CK(cudaMemcpyAsync(r.hlog.data(), logits_dev, size_t(V) * sizeof(float),
+                           cudaMemcpyDeviceToHost, r.stream));
+        CK(cudaStreamSynchronize(r.stream));
+        return sample_token(r.hlog, gp, rng);
+    }
+    std::vector<int> ids(static_cast<size_t>(k), 0);
+    std::vector<float> vals(static_cast<size_t>(k), 0.0f);
+    topk_f32_launch(logits_dev, V, k, r.d_topk_ids, r.d_topk_vals, r.stream);
+    CK(cudaMemcpyAsync(ids.data(), r.d_topk_ids, size_t(k) * sizeof(int),
+                       cudaMemcpyDeviceToHost, r.stream));
+    CK(cudaMemcpyAsync(vals.data(), r.d_topk_vals, size_t(k) * sizeof(float),
+                       cudaMemcpyDeviceToHost, r.stream));
+    CK(cudaStreamSynchronize(r.stream));
+
+    std::vector<double> probs(static_cast<size_t>(k));
+    const double inv_t = 1.0 / double(gp.temperature);
+    const double mx = double(vals[0]);
+    double sum = 0.0;
+    for (int i = 0; i < k; ++i) {
+        probs[size_t(i)] = std::exp((double(vals[size_t(i)]) - mx) * inv_t);
+        sum += probs[size_t(i)];
+    }
+    int cut = k;
+    if (gp.top_p > 0.0f && gp.top_p < 1.0f) {
+        double cum = 0.0;
+        for (int i = 0; i < k; ++i) {
+            cum += probs[size_t(i)] / sum;
+            if (cum >= double(gp.top_p)) { cut = i + 1; break; }
+        }
+    }
+    double sum2 = 0.0;
+    for (int i = 0; i < cut; ++i) sum2 += probs[size_t(i)];
+    std::uniform_real_distribution<double> dist(0.0, sum2);
+    double rr = dist(rng);
+    double acc = 0.0;
+    for (int i = 0; i < cut; ++i) {
+        acc += probs[size_t(i)];
+        if (rr <= acc) return ids[size_t(i)];
+    }
+    return ids[size_t(std::max(0, cut - 1))];
+}
+
+static int sample_token_gpu(Runner& r, const GenParams& gp, std::mt19937_64& rng) {
+    if (gp.temperature <= 0.0f) return r.sample_greedy_gpu_after_launch();
+    return sample_token_gpu_from(r, r.d_logits, gp, rng);
+}
+
 static GenOut run_generation(Runner& r, const std::vector<int>& prompt,
                              const GenParams& gp,
-                             const std::function<void(const std::string&)>& on_piece) {
+                             const std::function<void(const std::string&)>& on_piece,
+                             bool special_pieces = false) {
     GenOut out;
-    int pos = 0;
-    for (int tok : prompt) {
-        if (pos >= r.ctx) { out.ok = false; out.error = "prompt exceeds context"; return out; }
-        if (!r.forward(tok, pos++)) { out.ok = false; out.error = "forward failed"; return out; }
+    // Prefix KV cache: reuse the longest matching prefix currently in KV.
+    int lcp = 0;
+    {
+        const int lim = std::min(int(prompt.size()), r.kv_len);
+        while (lcp < lim && r.kv_ids[size_t(lcp)] == prompt[size_t(lcp)]) ++lcp;
+        // Local sliding-window layers only retain the last window when the
+        // cached sequence exceeded local_cap; in that case only a full-prefix
+        // continuation (lcp == kv_len) has coherent local KV.
+        if (r.kv_len > r.local_cap && lcp != r.kv_len) lcp = 0;
+    }
+    r.truncate_kv(lcp);
+    int pos = lcp;
+    {
+        int i = lcp;
+        while (i < int(prompt.size())) {
+            if (pos >= r.ctx) { out.ok = false; out.error = "prompt exceeds context"; return out; }
+            const int rem = int(prompt.size()) - i;
+            const int T = std::min(std::min(Runner::kMaxBatch, r.prefill_chunk), rem);
+            if (T == 1) {
+                const int tok = prompt[size_t(i)];
+                const bool last = (i + 1 == int(prompt.size()));
+                if (!r.prefill_batch(&tok, 1, pos, last)) {
+                    out.ok = false; out.error = "prefill failed"; return out;
+                }
+                r.note_kv_token(tok, pos);
+                ++pos;
+                ++i;
+                r.logits_pos = last ? (pos - 1) : -1;
+                continue;
+            }
+            if (pos + T > r.ctx) { out.ok = false; out.error = "prompt exceeds context"; return out; }
+            const bool last = (i + T == int(prompt.size()));
+            if (!r.prefill_batch(&prompt[size_t(i)], T, pos, last)) {
+                out.ok = false; out.error = "prefill failed"; return out;
+            }
+            r.note_kv_tokens(&prompt[size_t(i)], T, pos);
+            pos += T;
+            i += T;
+            r.logits_pos = last ? (pos - 1) : -1;
+        }
+    }
+    if (lcp == int(prompt.size()) && pos > 0 && r.logits_pos != pos - 1) {
+        // Entire prompt was cached but logits correspond to a later position
+        // (possible when the cached sequence was longer but <= local_cap).
+        if (!r.forward_launch(prompt.back(), pos - 1)) { out.ok = false; out.error = "forward failed"; return out; }
     }
     std::mt19937_64 rng(gp.has_seed ? gp.seed : (uint64_t(std::random_device{}()) << 32) ^ uint64_t(std::time(nullptr)));
     int budget = std::min(gp.max_tokens, r.ctx - pos);
-    for (int i = 0; i < budget; ++i) {
-        const int tok = sample_token(r.hlog, gp, rng);
-        if (tok == r.g.tok_eos || tok == r.g.tok_eot) { out.finish = "stop"; break; }
+    auto emit_token = [&](int tok) -> bool {
+        if (tok == r.g.tok_eos || tok == r.g.tok_eot) { out.finish = "stop"; return false; }
         out.ids.push_back(tok);
-        const std::string piece = r.tok->decode_token(tok, false);
+        const std::string piece = r.tok->decode_token(tok, special_pieces);
         std::string candidate = out.text + piece;
         bool stop_hit = false;
         size_t cut = candidate.size();
@@ -869,17 +1599,107 @@ static GenOut run_generation(Runner& r, const std::vector<int>& prompt,
             if (cut > out.text.size() && on_piece) on_piece(candidate.substr(out.text.size(), cut - out.text.size()));
             out.text = candidate.substr(0, cut);
             out.finish = "stop";
-            break;
+            return false;
         }
         if (!piece.empty()) {
             out.text += piece;
             if (on_piece) on_piece(piece);
         }
-        if (i + 1 >= budget) { out.finish = "length"; break; }
-        if (pos >= r.ctx) { out.finish = "length"; break; }
-        if (!r.forward(tok, pos++)) { out.finish = "length"; break; }
+        if (int(out.ids.size()) >= budget) { out.finish = "length"; return false; }
+        return true;
+    };
+    if (budget <= 0) { out.finish = "length"; return out; }
+
+    if (gp.temperature > 0.0f || r.spec_lookahead <= 0) {
+        for (int i = 0; i < budget; ++i) {
+            const int tok = sample_token_gpu(r, gp, rng);
+            if (!emit_token(tok)) break;
+            if (pos >= r.ctx) { out.finish = "length"; break; }
+            if (!r.forward_launch(tok, pos++)) { out.finish = "length"; break; }
+        }
+        return out;
     }
-    if (budget <= 0) out.finish = "length";
+
+    // Greedy prompt-lookup / n-gram speculative decoding. Verification uses
+    // the batched Q8 DP4A path for T <= kMaxVerify.
+    std::vector<int> seq = prompt;
+    std::vector<int> D(Runner::kMaxVerify);
+    int pending = -1;
+    int cooldown = 0;
+    int fail_streak = 0;
+    while (true) {
+        if (int(out.ids.size()) >= budget) { out.finish = "length"; break; }
+        const int tok0 = (pending >= 0) ? pending : r.sample_greedy_gpu_after_launch();
+        pending = -1;
+        if (!emit_token(tok0)) break;
+        seq.push_back(tok0);
+
+        int K = 0;
+        const int remaining = budget - int(out.ids.size());
+        int maxk = std::min({r.spec_lookahead, Runner::kMaxVerify - 1, remaining});
+        if (cooldown > 0) { --cooldown; maxk = 0; }
+        if (maxk > 0 && int(seq.size()) > 2) {
+            const int S = int(seq.size());
+            const int Lmax = std::min(8, S - 1);
+            for (int L = Lmax; L >= r.spec_min_ngram && K == 0; --L) {
+                const int s = S - L;
+                for (int p = s - 1; p >= 0; --p) {
+                    bool ok = true;
+                    for (int j = 0; j < L; ++j) {
+                        if (seq[size_t(p + j)] != seq[size_t(s + j)]) { ok = false; break; }
+                    }
+                    if (!ok) continue;
+                    const int avail = S - (p + L);
+                    const int cnt = std::min(maxk, avail);
+                    if (cnt <= 0) continue;
+                    for (int j = 0; j < cnt; ++j) D[size_t(1 + j)] = seq[size_t(p + L + j)];
+                    K = cnt;
+                    break;
+                }
+            }
+        }
+
+        if (K <= 0) {
+            if (!r.forward_launch(tok0, pos++)) { out.finish = "length"; break; }
+            continue;
+        }
+
+        D[0] = tok0;
+        const int T = K + 1;
+        const int old_pos = pos;
+        if (!r.prefill_batch(D.data(), T, old_pos, false, true)) {
+            out.finish = "length";
+            break;
+        }
+        r.logits_pos = -1;
+        std::vector<int> am;
+        r.batch_argmax(T, am);
+        int jacc = 0;
+        while (jacc < K && am[size_t(jacc)] == D[size_t(jacc + 1)]) ++jacc;
+
+        bool stopped = false;
+        int committed = 1; // D[0] = tok0 already emitted
+        for (int i = 1; i <= jacc; ++i) {
+            const size_t s0 = out.ids.size();
+            const bool cont = emit_token(D[size_t(i)]);
+            if (out.ids.size() > s0) ++committed;
+            if (!cont) { stopped = true; break; }
+        }
+        if (stopped) {
+            r.note_kv_tokens(D.data(), committed, old_pos);
+            pos = old_pos + committed;
+            break;
+        }
+        r.note_kv_tokens(D.data(), committed, old_pos);
+        pos = old_pos + committed;
+        for (int i = 1; i < committed; ++i) seq.push_back(D[size_t(i)]);
+        pending = am[size_t(jacc)];
+        if (jacc == 0) {
+            if (++fail_streak >= 2) { cooldown = 24; fail_streak = 0; }
+        } else {
+            fail_streak = 0;
+        }
+    }
     return out;
 }
 
@@ -1023,6 +1843,84 @@ static void extract_chat(const Runner& r, const GenOut& g, std::string& content,
     }
 }
 
+// Incremental chat output parser: scans accumulated token text and yields
+// deltas for reasoning_content (recipient=self) and content (recipient=user),
+// holding back incomplete special-token markers.
+struct ChatStreamState {
+    std::string raw, emitted_r, emitted_c;
+    bool any_header = false;
+
+    void scan(std::vector<std::pair<std::string, std::string>>& out, bool final) {
+        const std::string marker = "<|start|>assistant to=";
+        const std::string full = "<|start|>assistant" + raw;
+        std::string cur_r, cur_c;
+        any_header = false;
+        size_t pos = 0;
+        while (true) {
+            const size_t st = full.find(marker, pos);
+            if (st == std::string::npos) break;
+            const size_t msg = full.find("<|message|>", st + marker.size());
+            if (msg == std::string::npos) break;
+            any_header = true;
+            const std::string recipient = full.substr(st + marker.size(), msg - (st + marker.size()));
+            const size_t b0 = msg + 11;
+            const char* terms[3] = {"<|eom|>", "<|eot|>", "<|start|>"};
+            size_t e = std::string::npos;
+            for (const char* t : terms) {
+                const size_t p = full.find(t, b0);
+                if (p != std::string::npos && (e == std::string::npos || p < e)) e = p;
+            }
+            bool terminated = (e != std::string::npos);
+            if (!terminated && !final) {
+                size_t safe = full.size() - b0;
+                const size_t lt = full.rfind('<');
+                if (lt != std::string::npos && lt >= b0) {
+                    const std::string suff = full.substr(lt);
+                    for (const char* t : terms) {
+                        const std::string m(t);
+                        if (suff.size() < m.size() && m.compare(0, suff.size(), suff) == 0) {
+                            safe = lt - b0;
+                            break;
+                        }
+                    }
+                }
+                e = b0 + safe;
+            } else if (!terminated && final) {
+                e = full.size();
+            }
+            const std::string body = full.substr(b0, e - b0);
+            if (recipient == "self") cur_r += body;
+            else if (recipient == "user") cur_c += body;
+            if (!terminated) break;
+            pos = e;
+        }
+        if (cur_r.size() > emitted_r.size()) {
+            out.emplace_back("reasoning_content", cur_r.substr(emitted_r.size()));
+            emitted_r = cur_r;
+        }
+        if (cur_c.size() > emitted_c.size()) {
+            out.emplace_back("content", cur_c.substr(emitted_c.size()));
+            emitted_c = cur_c;
+        }
+    }
+
+    void feed(const std::string& piece, std::vector<std::pair<std::string, std::string>>& out) {
+        raw += piece;
+        scan(out, false);
+    }
+
+    void finish(const std::string& fallback_text,
+                std::vector<std::pair<std::string, std::string>>& out) {
+        scan(out, true);
+        if (!any_header && !fallback_text.empty()) {
+            if (emitted_c.empty()) {
+                out.emplace_back("content", fallback_text);
+                emitted_c = fallback_text;
+            }
+        }
+    }
+};
+
 static GenParams parse_gen_params(const Json& req, int remaining) {
     GenParams gp;
     if (const Json* v = req.get("max_tokens")) if (v->type == Json::NUM) gp.max_tokens = int(v->num);
@@ -1041,7 +1939,361 @@ static GenParams parse_gen_params(const Json& req, int remaining) {
     return gp;
 }
 
-static void handle_http(Runner& r, int fd, const std::string& model_id) {
+// -----------------------------------------------------------------------------
+// Concurrent request queue + continuous-batching engine.
+// HTTP worker threads parse requests, enqueue ClientJobs, and drain per-request
+// output queues. One engine thread exclusively owns all Runner/CUDA state.
+// -----------------------------------------------------------------------------
+static std::mutex g_log_mu;
+
+struct ClientJob {
+    std::vector<int> prompt;
+    GenParams gp;
+    bool special_pieces = false;
+    bool stream = false;
+
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<std::string> pieces;
+    bool done = false;
+    bool cancelled = false;
+    GenOut out;
+
+    void push_piece(const std::string& p) {
+        if (!stream || p.empty()) return;
+        std::lock_guard<std::mutex> lk(mu);
+        if (cancelled) return;
+        pieces.push_back(p);
+        cv.notify_all();
+    }
+    void cancel() {
+        std::lock_guard<std::mutex> lk(mu);
+        cancelled = true;
+        cv.notify_all();
+    }
+    bool is_cancelled() {
+        std::lock_guard<std::mutex> lk(mu);
+        return cancelled;
+    }
+    void finish(GenOut o) {
+        std::lock_guard<std::mutex> lk(mu);
+        out = std::move(o);
+        done = true;
+        cv.notify_all();
+    }
+};
+
+struct Engine {
+    struct Slot {
+        enum State { IDLE, PREFILL, DECODE } state = IDLE;
+        std::shared_ptr<ClientJob> job;
+        std::vector<int> prompt;
+        int prefill_i = 0;
+        int pos = 0;
+        int pending_tok = -1;
+        int pending_pos = 0;
+        int budget = 0;
+        int logits_pos = -1;
+        std::vector<int> kv_ids;
+        int kv_len = 0;
+        GenOut out;
+        std::mt19937_64 rng;
+    };
+
+    Runner& r;
+    int max_seqs;
+    std::mutex q_mu;
+    std::condition_variable q_cv;
+    std::deque<std::shared_ptr<ClientJob>> pending;
+    bool stop = false;
+    std::vector<Slot> slots;
+    std::thread worker;
+
+    Engine(Runner& runner, int max_seqs_)
+        : r(runner), max_seqs(std::max(1, max_seqs_)) {}
+
+    void start() {
+        worker = std::thread([this]() { run(); });
+        worker.detach();
+    }
+
+    void submit(const std::shared_ptr<ClientJob>& job) {
+        {
+            std::lock_guard<std::mutex> lk(q_mu);
+            pending.push_back(job);
+        }
+        q_cv.notify_one();
+    }
+
+    void run() {
+        if (max_seqs <= 1) run_single();
+        else run_multi();
+    }
+
+    void run_single() {
+        for (;;) {
+            std::shared_ptr<ClientJob> job;
+            {
+                std::unique_lock<std::mutex> lk(q_mu);
+                while (pending.empty() && !stop) q_cv.wait(lk);
+                if (pending.empty() && stop) break;
+                job = pending.front();
+                pending.pop_front();
+            }
+            if (job->is_cancelled()) {
+                GenOut o;
+                o.ok = false;
+                o.error = "cancelled";
+                job->finish(std::move(o));
+                continue;
+            }
+            std::function<void(const std::string&)> cb;
+            if (job->stream) cb = [job](const std::string& p) { job->push_piece(p); };
+            GenOut out = run_generation(r, job->prompt, job->gp, cb, job->special_pieces);
+            job->finish(std::move(out));
+        }
+    }
+
+    static void note_kv(Slot& st, int token, int pos) {
+        if (pos < int(st.kv_ids.size())) st.kv_ids[size_t(pos)] = token;
+        else {
+            if (int(st.kv_ids.size()) < pos) st.kv_ids.resize(size_t(pos) + 1, -1);
+            st.kv_ids.push_back(token);
+        }
+        if (st.kv_len < pos + 1) st.kv_len = pos + 1;
+    }
+
+    void finish_slot(int si, const char* error = nullptr) {
+        Slot& st = slots[size_t(si)];
+        if (error) {
+            st.out.ok = false;
+            st.out.error = error;
+        }
+        if (st.job) st.job->finish(st.out);
+        st.job.reset();
+        st.prompt.clear();
+        st.state = Slot::IDLE;
+        st.pending_tok = -1;
+    }
+
+    bool emit_token_slot(Slot& st, int tok) {
+        if (tok == r.g.tok_eos || tok == r.g.tok_eot) {
+            st.out.finish = "stop";
+            return false;
+        }
+        st.out.ids.push_back(tok);
+        const std::string piece = r.tok->decode_token(tok, st.job->special_pieces);
+        std::string candidate = st.out.text + piece;
+        bool stop_hit = false;
+        size_t cut = candidate.size();
+        for (const std::string& s : st.job->gp.stops) {
+            if (!s.empty() && ends_with(candidate, s)) {
+                stop_hit = true;
+                cut = candidate.size() - s.size();
+                break;
+            }
+        }
+        if (stop_hit) {
+            if (cut > st.out.text.size()) {
+                const std::string emit = candidate.substr(st.out.text.size(), cut - st.out.text.size());
+                st.job->push_piece(emit);
+            }
+            st.out.text = candidate.substr(0, cut);
+            st.out.finish = "stop";
+            return false;
+        }
+        if (!piece.empty()) {
+            st.out.text += piece;
+            st.job->push_piece(piece);
+        }
+        if (int(st.out.ids.size()) >= st.budget) {
+            st.out.finish = "length";
+            return false;
+        }
+        return true;
+    }
+
+    void prepare_slot(int si, const std::shared_ptr<ClientJob>& job) {
+        Slot& st = slots[size_t(si)];
+        st.job = job;
+        st.prompt = job->prompt;
+        st.out = GenOut();
+        st.rng.seed(job->gp.has_seed
+                        ? job->gp.seed
+                        : (uint64_t(std::random_device{}()) << 32) ^ uint64_t(std::time(nullptr)));
+        const std::vector<int>& prompt = st.prompt;
+
+        // Per-slot prefix KV cache reuse (same rule as single-request path).
+        int lcp = 0;
+        {
+            const int lim = std::min(int(prompt.size()), st.kv_len);
+            while (lcp < lim && st.kv_ids[size_t(lcp)] == prompt[size_t(lcp)]) ++lcp;
+            if (st.kv_len > r.local_cap && lcp != st.kv_len) lcp = 0;
+        }
+        st.kv_len = lcp;
+        st.kv_ids.resize(size_t(lcp));
+        st.logits_pos = -1;
+        st.budget = std::min(job->gp.max_tokens, r.slot_ctx - int(prompt.size()));
+        if (st.budget < 0) st.budget = 0;
+
+        if (lcp < int(prompt.size())) {
+            st.prefill_i = lcp;
+            st.pos = lcp;
+            st.state = Slot::PREFILL;
+        } else {
+            // Entire prompt is already cached. Recompute logits for the last
+            // prompt token by feeding it once more, then sample the first token.
+            if (st.budget <= 0 || prompt.empty()) {
+                st.out.finish = "length";
+                finish_slot(si);
+                return;
+            }
+            st.pending_tok = prompt.back();
+            st.pending_pos = int(prompt.size()) - 1;
+            st.pos = int(prompt.size());
+            st.state = Slot::DECODE;
+        }
+    }
+
+    void process_prefill_chunk(int si) {
+        Slot& st = slots[size_t(si)];
+        const std::vector<int>& prompt = st.prompt;
+        const int N = int(prompt.size());
+        const int rem = N - st.prefill_i;
+        if (rem <= 0) {
+            st.out.ok = false;
+            st.out.error = "prefill state error";
+            finish_slot(si);
+            return;
+        }
+        const int T = std::min(std::min(Runner::kMaxBatch, r.prefill_chunk), rem);
+        const int pos0 = st.prefill_i;
+        const bool last = (pos0 + T == N);
+        if (!r.prefill_batch(prompt.data() + size_t(pos0), T, pos0, last, false, si)) {
+            st.out.ok = false;
+            st.out.error = "prefill failed";
+            finish_slot(si);
+            return;
+        }
+        for (int t = 0; t < T; ++t) note_kv(st, prompt[size_t(pos0 + t)], pos0 + t);
+        st.prefill_i += T;
+        st.pos = st.prefill_i;
+        st.logits_pos = last ? (pos0 + T - 1) : -1;
+        if (!last) return;
+        if (st.budget <= 0) {
+            st.out.finish = "length";
+            finish_slot(si);
+            return;
+        }
+        const int tok = (st.job->gp.temperature <= 0.0f)
+                            ? r.sample_greedy_gpu_after_launch()
+                            : sample_token_gpu_from(r, r.d_logits, st.job->gp, st.rng);
+        if (!emit_token_slot(st, tok)) {
+            finish_slot(si);
+            return;
+        }
+        st.pending_tok = tok;
+        st.pending_pos = st.pos;
+        st.state = Slot::DECODE;
+    }
+
+    void run_multi() {
+        slots.resize(size_t(max_seqs));
+        for (;;) {
+            {
+                std::lock_guard<std::mutex> lk(q_mu);
+                for (int s = 0; s < max_seqs && !pending.empty(); ++s) {
+                    if (slots[size_t(s)].state != Slot::IDLE) continue;
+                    auto job = pending.front();
+                    pending.pop_front();
+                    prepare_slot(s, job);
+                }
+            }
+            bool any = false;
+            for (int s = 0; s < max_seqs; ++s) {
+                Slot& st = slots[size_t(s)];
+                if (st.state == Slot::IDLE) continue;
+                if (st.job && st.job->is_cancelled()) {
+                    finish_slot(s, "cancelled");
+                    continue;
+                }
+                any = true;
+            }
+            if (!any) {
+                std::unique_lock<std::mutex> lk(q_mu);
+                q_cv.wait(lk, [&]() { return !pending.empty() || stop; });
+                if (stop && pending.empty()) break;
+                continue;
+            }
+
+            // Interleave one prefill chunk with a batched decode step over all
+            // currently decoding sequences.
+            int ps = -1;
+            for (int s = 0; s < max_seqs; ++s) {
+                if (slots[size_t(s)].state == Slot::PREFILL) { ps = s; break; }
+            }
+            if (ps >= 0) process_prefill_chunk(ps);
+
+            std::vector<int> ids, toks, poss, idxs;
+            for (int s = 0; s < max_seqs; ++s) {
+                Slot& st = slots[size_t(s)];
+                if (st.state != Slot::DECODE || !st.job) continue;
+                if (st.job->is_cancelled()) continue;
+                ids.push_back(s);
+                toks.push_back(st.pending_tok);
+                poss.push_back(st.pending_pos);
+                idxs.push_back(s);
+            }
+            if (ids.size() == 1) {
+                const int si = ids[0];
+                Slot& st = slots[size_t(si)];
+                const int tok_in = toks[0];
+                const int pos_in = poss[0];
+                if (!r.forward_launch_slot(si, tok_in, pos_in)) {
+                    finish_slot(si, "decode failed");
+                } else {
+                    note_kv(st, tok_in, pos_in);
+                    st.logits_pos = pos_in;
+                    const int tok = (st.job->gp.temperature <= 0.0f)
+                                        ? r.sample_greedy_gpu_after_launch()
+                                        : sample_token_gpu_from(r, r.d_logits, st.job->gp, st.rng);
+                    if (!emit_token_slot(st, tok)) {
+                        finish_slot(si);
+                    } else {
+                        st.pending_tok = tok;
+                        st.pending_pos = pos_in + 1;
+                        st.pos = st.pending_pos;
+                    }
+                }
+            } else if (!ids.empty()) {
+                if (!r.decode_batch_step(ids, toks, poss)) {
+                    std::lock_guard<std::mutex> lk(g_log_mu);
+                    std::fprintf(stderr, "decode_batch_step failed for T=%zu\n", ids.size());
+                    for (int s : idxs) finish_slot(s, "decode failed");
+                } else {
+                    const int T = int(ids.size());
+                    for (int t = 0; t < T; ++t) {
+                        const int si = idxs[size_t(t)];
+                        Slot& st = slots[size_t(si)];
+                        note_kv(st, toks[size_t(t)], poss[size_t(t)]);
+                        st.logits_pos = poss[size_t(t)];
+                        const float* row = r.d_b_logits + static_cast<size_t>(t) * r.V;
+                        const int tok = sample_token_gpu_from(r, row, st.job->gp, st.rng);
+                        if (!emit_token_slot(st, tok)) {
+                            finish_slot(si);
+                        } else {
+                            st.pending_tok = tok;
+                            st.pending_pos = poss[size_t(t)] + 1;
+                            st.pos = st.pending_pos;
+                        }
+                    }
+                }
+            }
+        }
+    }
+};
+
+static void handle_http(Runner& r, Engine& eng, int fd, const std::string& model_id) {
     HttpRequest req;
     if (!read_http(fd, req)) return;
 
@@ -1086,24 +2338,53 @@ static void handle_http(Runner& r, int fd, const std::string& model_id) {
         prompt = r.tok->encode(ptxt, r.g.add_bos, true);
     }
     if (prompt.empty()) { http_error(fd, 400, "empty prompt"); return; }
-    if (int(prompt.size()) >= r.ctx) { http_error(fd, 400, "prompt exceeds context length"); return; }
+    if (int(prompt.size()) >= r.slot_ctx) { http_error(fd, 400, "prompt exceeds context length"); return; }
 
-    const GenParams gp = parse_gen_params(body, r.ctx - int(prompt.size()));
+    const GenParams gp = parse_gen_params(body, r.slot_ctx - int(prompt.size()));
     const long long created = (long long)std::time(nullptr);
     const std::string cid = std::string(is_chat ? "chatcmpl-" : "cmpl-") + std::to_string(created);
+
+    auto job = std::make_shared<ClientJob>();
+    job->prompt = prompt;
+    job->gp = gp;
+    job->stream = stream;
+    job->special_pieces = is_chat && stream;
+    eng.submit(job);
+
+    // Wait for the next batch of streaming pieces or completion.
+    auto wait_stream = [&](size_t& consumed, std::vector<std::string>& batch, bool& done) {
+        std::unique_lock<std::mutex> lk(job->mu);
+        job->cv.wait(lk, [&]() { return consumed < job->pieces.size() || job->done; });
+        batch.assign(job->pieces.begin() + static_cast<std::ptrdiff_t>(consumed),
+                     job->pieces.end());
+        consumed = job->pieces.size();
+        done = job->done;
+    };
+    auto wait_done = [&]() -> GenOut {
+        std::unique_lock<std::mutex> lk(job->mu);
+        job->cv.wait(lk, [&]() { return job->done; });
+        return job->out;
+    };
 
     if (is_comp) {
         if (stream) {
             std::string h = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
-            send_all(fd, h.data(), h.size());
-            auto on_piece = [&](const std::string& piece) {
-                std::string chunk = "{\"id\":\"" + cid + "\",\"object\":\"text_completion\",\"created\":" +
-                    std::to_string(created) + ",\"model\":\"" + model_id +
-                    "\",\"choices\":[{\"text\":\"" + json_escape(piece) + "\",\"index\":0,\"finish_reason\":null}]}";
-                std::string ev = "data: " + chunk + "\n\n";
-                send_all(fd, ev.data(), ev.size());
-            };
-            GenOut out = run_generation(r, prompt, gp, on_piece);
+            if (!send_all(fd, h.data(), h.size())) { job->cancel(); return; }
+            size_t consumed = 0;
+            for (;;) {
+                std::vector<std::string> batch;
+                bool done = false;
+                wait_stream(consumed, batch, done);
+                for (const std::string& piece : batch) {
+                    std::string chunk = "{\"id\":\"" + cid + "\",\"object\":\"text_completion\",\"created\":" +
+                        std::to_string(created) + ",\"model\":\"" + model_id +
+                        "\",\"choices\":[{\"text\":\"" + json_escape(piece) + "\",\"index\":0,\"finish_reason\":null}]}";
+                    std::string ev = "data: " + chunk + "\n\n";
+                    if (!send_all(fd, ev.data(), ev.size())) { job->cancel(); return; }
+                }
+                if (done) break;
+            }
+            GenOut out = wait_done();
             if (!out.ok) { std::string ev = "data: [DONE]\n\n"; send_all(fd, ev.data(), ev.size()); return; }
             std::string fin = "{\"id\":\"" + cid + "\",\"object\":\"text_completion\",\"created\":" +
                 std::to_string(created) + ",\"model\":\"" + model_id +
@@ -1111,7 +2392,7 @@ static void handle_http(Runner& r, int fd, const std::string& model_id) {
             std::string ev = "data: " + fin + "\n\ndata: [DONE]\n\n";
             send_all(fd, ev.data(), ev.size());
         } else {
-            GenOut out = run_generation(r, prompt, gp, nullptr);
+            GenOut out = wait_done();
             if (!out.ok) { http_error(fd, 500, out.error); return; }
             std::string body_out = "{\"id\":\"" + cid + "\",\"object\":\"text_completion\",\"created\":" +
                 std::to_string(created) + ",\"model\":\"" + model_id +
@@ -1125,26 +2406,65 @@ static void handle_http(Runner& r, int fd, const std::string& model_id) {
     }
 
     // Chat completions.
-    GenOut out = run_generation(r, prompt, gp, nullptr);
+    if (stream) {
+        std::string h = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+        if (!send_all(fd, h.data(), h.size())) { job->cancel(); return; }
+        auto send_chunk = [&](const std::string& delta) -> bool {
+            std::string c = "{\"id\":\"" + cid + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
+                std::to_string(created) + ",\"model\":\"" + model_id +
+                "\",\"choices\":[{\"index\":0,\"delta\":" + delta + ",\"finish_reason\":null}]}";
+            std::string ev = "data: " + c + "\n\n";
+            return send_all(fd, ev.data(), ev.size());
+        };
+        if (!send_chunk("{\"role\":\"assistant\"}")) { job->cancel(); return; }
+        ChatStreamState css;
+        size_t consumed = 0;
+        for (;;) {
+            std::vector<std::string> batch;
+            bool done = false;
+            wait_stream(consumed, batch, done);
+            for (const std::string& piece : batch) {
+                std::vector<std::pair<std::string, std::string>> deltas;
+                css.feed(piece, deltas);
+                for (const auto& d : deltas) {
+                    if (!send_chunk("{\"" + d.first + "\":\"" + json_escape(d.second) + "\"}")) {
+                        job->cancel();
+                        return;
+                    }
+                }
+            }
+            if (done) break;
+        }
+        GenOut out = wait_done();
+        if (out.ok) {
+            std::string fallback;
+            for (int id : out.ids) fallback += r.tok->decode_token(id, false);
+            std::vector<std::pair<std::string, std::string>> deltas;
+            css.finish(fallback, deltas);
+            for (const auto& d : deltas) {
+                if (!send_chunk("{\"" + d.first + "\":\"" + json_escape(d.second) + "\"}")) {
+                    job->cancel();
+                    return;
+                }
+            }
+            std::string c2 = "{\"id\":\"" + cid + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
+                std::to_string(created) + ",\"model\":\"" + model_id +
+                "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + out.finish + "\"}]}";
+            std::string ev = "data: " + c2 + "\n\ndata: [DONE]\n\n";
+            send_all(fd, ev.data(), ev.size());
+        } else {
+            std::string ev = "data: [DONE]\n\n";
+            send_all(fd, ev.data(), ev.size());
+        }
+        return;
+    }
+
+    GenOut out = wait_done();
     if (!out.ok) { http_error(fd, 500, out.error); return; }
     std::string content, reasoning;
     extract_chat(r, out, content, reasoning);
 
-    if (stream) {
-        std::string h = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
-        send_all(fd, h.data(), h.size());
-        std::string delta = "{\"role\":\"assistant\",\"content\":\"" + json_escape(content) + "\"";
-        if (!reasoning.empty()) delta += ",\"reasoning_content\":\"" + json_escape(reasoning) + "\"";
-        delta += "}";
-        std::string c1 = "{\"id\":\"" + cid + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
-            std::to_string(created) + ",\"model\":\"" + model_id +
-            "\",\"choices\":[{\"index\":0,\"delta\":" + delta + ",\"finish_reason\":null}]}";
-        std::string c2 = "{\"id\":\"" + cid + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
-            std::to_string(created) + ",\"model\":\"" + model_id +
-            "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + out.finish + "\"}]}";
-        std::string ev = "data: " + c1 + "\n\ndata: " + c2 + "\n\ndata: [DONE]\n\n";
-        send_all(fd, ev.data(), ev.size());
-    } else {
+    {
         std::string msg = "{\"role\":\"assistant\",\"content\":\"" + json_escape(content) + "\"";
         if (!reasoning.empty()) msg += ",\"reasoning_content\":\"" + json_escape(reasoning) + "\"";
         msg += "}";
@@ -1158,7 +2478,10 @@ static void handle_http(Runner& r, int fd, const std::string& model_id) {
     }
 }
 
-static void serve_http(Runner& r, int port, const std::string& model_id) {
+static void serve_http(Runner& r, int port, const std::string& model_id, int max_seqs) {
+    Engine eng(r, max_seqs);
+    eng.start();
+
     int srv = ::socket(AF_INET, SOCK_STREAM, 0);
     if (srv < 0) { std::perror("socket"); std::exit(1); }
     int one = 1;
@@ -1168,14 +2491,26 @@ static void serve_http(Runner& r, int port, const std::string& model_id) {
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
     addr.sin_port = htons(uint16_t(port));
     if (::bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) { std::perror("bind"); std::exit(1); }
-    if (::listen(srv, 8) != 0) { std::perror("listen"); std::exit(1); }
-    std::printf("serving %s on 0.0.0.0:%d (single-batch)\n", model_id.c_str(), port);
+    if (::listen(srv, 16) != 0) { std::perror("listen"); std::exit(1); }
+    std::printf("serving %s on 0.0.0.0:%d (max-seqs=%d, slot-ctx=%d)\n",
+                model_id.c_str(), port, max_seqs, r.slot_ctx);
     std::fflush(stdout);
     for (;;) {
         int cfd = ::accept(srv, nullptr, nullptr);
         if (cfd < 0) { if (errno == EINTR) continue; break; }
-        handle_http(r, cfd, model_id);
-        ::close(cfd);
+        std::string mid = model_id;
+        std::thread([&r, &eng, cfd, mid]() {
+            try {
+                handle_http(r, eng, cfd, mid);
+            } catch (const std::exception& e) {
+                std::lock_guard<std::mutex> lk(g_log_mu);
+                std::fprintf(stderr, "request thread error: %s\n", e.what());
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(g_log_mu);
+                std::fprintf(stderr, "request thread error\n");
+            }
+            ::close(cfd);
+        }).detach();
     }
     ::close(srv);
 }
@@ -1186,11 +2521,17 @@ int main(int argc, char** argv) {
     std::string prompt_text;
     std::string ids_file;
     std::string dump_path;
-    int ctx = 4096;
+    int ctx = 16384;
     int max_tokens = 0;
     bool tokenize_only = false;
     bool serve = false;
+    bool kernel_bench = false;
     int port = 8080;
+    int spec_lookahead = 4;
+    int spec_min_ngram = 5;
+    int prefill_chunk = 64;
+    int max_seqs = 2;
+    int slot_ctx_arg = 0;
     std::string model_id = "muse-glimmer-1.5-30b";
 
     for (int i = 1; i < argc; ++i) {
@@ -1205,10 +2546,16 @@ int main(int argc, char** argv) {
         else if (a == "--max-tokens") max_tokens = std::atoi(next().c_str());
         else if (a == "--tokenize-only") tokenize_only = true;
         else if (a == "--serve") serve = true;
+        else if (a == "--kernel-bench") kernel_bench = true;
         else if (a == "--port") port = std::atoi(next().c_str());
         else if (a == "--model-id") model_id = next();
+        else if (a == "--spec") spec_lookahead = std::atoi(next().c_str());
+        else if (a == "--spec-min-ngram") spec_min_ngram = std::atoi(next().c_str());
+        else if (a == "--prefill-chunk") prefill_chunk = std::atoi(next().c_str());
+        else if (a == "--max-seqs") max_seqs = std::atoi(next().c_str());
+        else if (a == "--slot-ctx") slot_ctx_arg = std::atoi(next().c_str());
         else if (a == "--help") {
-            std::printf("usage: %s --model M.gguf --ctx N [--serve --port 8080] [--prompt TEXT | --prompt-ids IDS | --prompt-ids-file F] [--max-tokens N] [--dump-logits F] [--tokenize-only]\n", argv[0]);
+            std::printf("usage: %s --model M.gguf --ctx N [--serve --port 8080] [--max-seqs N] [--slot-ctx N] [--prompt TEXT | --prompt-ids IDS | --prompt-ids-file F] [--max-tokens N] [--dump-logits F] [--tokenize-only] [--spec N] [--spec-min-ngram N] [--prefill-chunk N] [--kernel-bench]\n", argv[0]);
             return 0;
         } else { std::fprintf(stderr, "unknown arg %s\n", a.c_str()); return 1; }
     }
@@ -1235,9 +2582,14 @@ int main(int argc, char** argv) {
     }
 
     Runner r;
-    r.load(model_path.c_str(), ctx);
+    r.spec_lookahead = spec_lookahead;
+    r.spec_min_ngram = spec_min_ngram;
+    r.prefill_chunk = std::max(1, prefill_chunk);
+    const int load_seqs = (serve && !kernel_bench) ? max_seqs : 1;
+    r.load(model_path.c_str(), ctx, true, load_seqs, slot_ctx_arg);
+    if (kernel_bench) { r.bench_kernels(); return 0; }
     if (serve) {
-        serve_http(r, port, model_id);
+        serve_http(r, port, model_id, r.num_slots);
         return 0;
     }
     if (prompt_ids.empty() && !prompt_text.empty()) {
@@ -1247,9 +2599,32 @@ int main(int argc, char** argv) {
     if ((int)prompt_ids.size() > ctx) { std::fprintf(stderr, "prompt too long (%zu > %d)\n", prompt_ids.size(), ctx); return 1; }
 
     auto t_start = std::chrono::steady_clock::now();
-    for (int i = 0; i < (int)prompt_ids.size(); ++i) {
-        if (!r.forward(prompt_ids[i], i)) return 1;
+    {
+        int pos = 0;
+        int i = 0;
+        const int n = int(prompt_ids.size());
+        while (i < n) {
+            const int rem = n - i;
+            const int T = std::min(std::min(Runner::kMaxBatch, r.prefill_chunk), rem);
+            if (T == 1) {
+                const int tok = prompt_ids[size_t(i)];
+                const bool last = (i + 1 == n);
+                if (!r.prefill_batch(&tok, 1, pos, last)) return 1;
+                r.note_kv_token(tok, pos);
+                ++pos;
+                ++i;
+                r.logits_pos = last ? (pos - 1) : -1;
+                continue;
+            }
+            const bool last = (i + T == n);
+            if (!r.prefill_batch(&prompt_ids[size_t(i)], T, pos, last)) return 1;
+            r.note_kv_tokens(&prompt_ids[size_t(i)], T, pos);
+            pos += T;
+            i += T;
+            r.logits_pos = last ? (pos - 1) : -1;
+        }
     }
+    r.sync_logits();
     auto t_after_prompt = std::chrono::steady_clock::now();
     double prefill_s = std::chrono::duration<double>(t_after_prompt - t_start).count();
     std::printf("prompt tokens=%zu prefill=%.3f s (%.2f tok/s)  pos=%d\n",

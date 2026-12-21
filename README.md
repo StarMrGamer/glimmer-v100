@@ -2,7 +2,7 @@
 
 Bare-metal C++17 + CUDA inference engine for **Muse-Glimmer-1.5-30B-INT4-Q4_K** on an **NVIDIA Tesla V100 16GB (Volta, SM 7.0)**.
 
-No Python at runtime. One binary loads the GGUF, keeps the whole text model in VRAM, serves an OpenAI-compatible HTTP API on `:8080`, and uses CUDA 13 (`sm_75`) through [volta-forever](https://github.com/nbald/volta-forever).
+No Python at runtime. One binary loads the GGUF, keeps the whole text model in VRAM, serves an OpenAI-compatible HTTP API on `:8080`, and is built natively for `sm_70` with CUDA 12.9.1 (no volta-forever / sm_75 translation layer).
 
 > Model weights are **not** included in this repo. Download them from
 > [`meta-models/Muse-Glimmer-1.5-30B-GGUF`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF)
@@ -10,32 +10,29 @@ No Python at runtime. One binary loads the GGUF, keeps the whole text model in V
 
 ## Status
 
-Working on a real Tesla V100-SXM2-16GB:
+Working on a real Tesla V100-SXM2-16GB at stock clocks (877.5 MHz HBM2, 1290 MHz SM, 300 W):
 
-- GGUF v3 loader with exact VRAM accounting
-- In-place Q4_K block repack (same 144 bytes / 256 weights = 4.5 bpw, zero extra VRAM)
-- Q4_K weights × Q8_1 activations GEMV using DP4A, FP32 accumulation
-- Fused multi-matrix GEMV for QKV+attention-gate and FFN gate+up
-- Fused per-head Q/K RMSNorm + NORM (interleaved-pair) RoPE
-- Fused RMSNorm + Q8_1 quantize, residual-add + RMSNorm + quantize, gated activations + quantize
-- Split-K online-softmax decode attention with GQA (32 Q / 2 KV heads, head_dim 128)
-- Hybrid attention: 39 local SWA layers (window 2048) + 13 global layers, FP16 KV cache
-- One CUDA graph captured per token forward pass
+- GGUF v3 loader with exact VRAM accounting; multithreaded in-place Q4_K repack + GPU-side repack and pinned-memory async H2D upload (warm-cache start ~5 s)
+- Q4_K weights × Q8_1 activations GEMV using DP4A, FP32 accumulation; fused multi-matrix GEMV for QKV+gate and FFN gate+up
+- Batched WMMA (`16×16×16` FP16→FP32) Q4_K prefill GEMM, 64-token tiles
+- **INT8 KV cache** with per-head-per-token F32 scales (`[head][cap][D]`), hybrid SWA/global attention, default `--ctx 16384`
+- Fused decode attention: Q RMSNorm + NORM RoPE + split-K online-softmax attention + sigmoid gate + Q8 quantization in one kernel; fused KV norm+RoPE+INT8 append
+- Fused post-norm + residual add + pre-norm + Q8 quantization; fast register-resident norm kernels
+- **GPU-side greedy/top-k sampling**; greedy argmax is fused with logit finalization inside the captured CUDA graph, so a greedy decode step is one graph launch + a 4-byte D2H copy
+- **Prefix KV caching** across requests/multi-turn chat; true token-by-token SSE streaming for completions and chat (reasoning_content/content deltas)
+- **Prompt-lookup / n-gram speculative decoding** (zero extra VRAM, greedy; default lookahead 4, `--spec-min-ngram 5`)
+- **Continuous batching / concurrent requests** (`--max-seqs`, default 2): per-slot KV caches and per-slot CUDA graphs, threaded HTTP/SSE workers, batched decode over active slots
 - GPT-2 byte-level BPE tokenizer with `inkling2` / GPT-4o pre-tokenization and special-token parsing
-- Muse Glimmer chat template (default system prompt, current date, reasoning-strength levels, recipient turns)
 - OpenAI-compatible endpoints: `/health`, `/v1/models`, `/v1/completions`, `/v1/chat/completions` (streaming + non-streaming)
 - Greedy / temperature / top-k / top-p / seed / stop sampling
 
 ## Hardware / toolchain
 
-Tested with:
-
 - Tesla V100-SXM2-16GB, 80 SMs, driver `580.178.04`
-- CUDA 13.0.2 (`nvidia/cuda:13.0.2-devel-ubuntu24.04`), target `compute_75/sm_75`
-- volta-forever 0.1.7 (`vf` launcher)
-- Host has no CUDA toolkit; the Makefile builds inside Docker with `-cudart=static`
+- CUDA 12.9.1 (`nvidia/cuda:12.9.1-devel-ubuntu24.04`), target `compute_70/sm_70`
+- Host has no CUDA toolkit; the Makefile builds inside Docker with static cudart
 
-`volta-forever` is required because CUDA 13 cannot compile for `sm_70`; it translates the `sm_75` cubins to Volta at module load. The engine avoids Turing-only features and treats the device as Volta regardless of the reported `7.5` capability.
+> Important: run the V100 at **stock HBM clock (877.5 MHz)**. Forcing 1107 MHz via an HBM overclock on this card produced intermittent silent bit flips in GPU reads (deterministic parity only after restoring stock clocks). SM boost/PL (e.g. 300 W) can be tuned independently.
 
 ## Build
 
@@ -43,18 +40,24 @@ Tested with:
 make
 ```
 
-This runs `nvcc` inside `nvidia/cuda:13.0.2-devel-ubuntu24.04` and produces `build/engine`.
+This runs `nvcc` inside `nvidia/cuda:12.9.1-devel-ubuntu24.04` and produces `build/engine`.
 
 ## Run
 
-Download the GGUF, then:
-
 ```bash
-MODEL=/path/to/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
-CUDA_MODULE_LOADING=LAZY ./vf ./build/engine --model "$MODEL" --ctx 4096 --serve --port 8080
+MODEL=/data/glimmer/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
+# ensure the NVIDIA driver library is visible if not in ldconfig:
+export LD_LIBRARY_PATH=/path/to/driver/lib:$LD_LIBRARY_PATH
+./build/engine --model "$MODEL" --ctx 16384 --serve --port 8080
 ```
 
-(`vf` is the volta-forever launcher; using `eval "$(vf env)"` or running through the `vf` wrapper both work.)
+Server options:
+
+- `--max-seqs N` (default 2): concurrent sequence slots. At `--ctx 16384`, 2 slots fit in 16 GB; use e.g. `--ctx 8192 --max-seqs 4` for 4 slots. Per-slot context is auto-reduced if needed, with a printed VRAM/KV plan.
+- `--slot-ctx N`: explicit per-slot context cap.
+- `--spec N` / `--spec-min-ngram N`: prompt-lookup speculative decoding (greedy); defaults `4` / `5`. Use `--spec 0` to disable.
+- `--prefill-chunk N` (default 64).
+- `--kernel-bench`: print per-kernel timings without serving.
 
 ### HTTP API
 
@@ -62,10 +65,6 @@ CUDA_MODULE_LOADING=LAZY ./vf ./build/engine --model "$MODEL" --ctx 4096 --serve
 curl http://127.0.0.1:8080/v1/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"muse-glimmer-1.5-30b","prompt":"The capital of France is","max_tokens":8,"temperature":0}'
-```
-
-```json
-{"choices":[{"text":" Paris. The capital of France is Paris", ...}]}
 ```
 
 Chat:
@@ -76,53 +75,63 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"muse-glimmer-1.5-30b","messages":[{"role":"user","content":"What is the capital of France? Answer in one short sentence."}],"max_tokens":120,"temperature":0,"reasoning_effort":"low"}'
 ```
 
-Chat `reasoning_effort` accepts `low` (8), `medium` (32), `high` (256), `xhigh` (512, default). Reasoning turns (`to=self`) are returned as `reasoning_content`; the final turn (`to=user`) is returned as `content`.
+`reasoning_effort` accepts `low` (8), `medium` (32), `high` (256), `xhigh` (512, default). Set `"stream":true` for SSE; chat streams `reasoning_content` / `content` deltas.
 
 ### CLI
 
 ```bash
 # token-ID runner, greedy, dump first-token logits
-CUDA_MODULE_LOADING=LAZY ./vf ./build/engine --model "$MODEL" --ctx 4096 \
+./build/engine --model "$MODEL" --ctx 4096 \
   --prompt-ids-file parity/prompt.ids --max-tokens 8 --dump-logits parity/ours_logits.f32
 
 # raw-text prompt
-CUDA_MODULE_LOADING=LAZY ./vf ./build/engine --model "$MODEL" --ctx 4096 \
-  --prompt "The capital of France is" --max-tokens 16
+./build/engine --model "$MODEL" --ctx 4096 --prompt "The capital of France is" --max-tokens 16
 
 # tokenizer check, no GPU weights loaded
-./vf ./build/engine --model "$MODEL" --tokenize-only --prompt "Hello, world! 1234567890"
+./build/engine --model "$MODEL" --tokenize-only --prompt "Hello, world!"
 ```
 
 ## Memory (measured on this V100)
 
 ```text
-CUDA-visible total:       15,872 MiB
-free after context:       15,564 MiB
-weights arena:            14,947.1 MiB   (text model, all Q4_K + F32 norms)
-KV cache at ctx=4096:        130.0 MiB   (39 local layers x 2048 + 13 global x 4096, FP16)
-free after model ready:      476.0 MiB   (includes CUDA graph and workspace)
+CUDA-visible total:             15,872 MiB
+weights arena (text model):     14,947.1 MiB
+single-slot ctx=16384 INT8 KV:     187.7 MiB
+2-slot  ctx=16384 INT8 KV:         375.4 MiB  (free VRAM after ready: ~188 MiB)
+4-slot  ctx=8192  INT8 KV:         536.2 MiB  (free VRAM after ready: ~22 MiB)
 ```
 
-The 15.7 GB GGUF is actually a ~27.85B text model (29.6B including the vision encoder, which is not loaded). A nominal 30.0B Q4_K model at 4.5 bpw does **not** fit in 16 GB.
+The 15.7 GB GGUF is a ~27.85B text model (vision encoder is not loaded). Per generated token the engine streams ~14.9 GB of Q4_K weights plus the lm_head; at ~900 GB/s HBM2 peak the single-stream roofline is ~60 tok/s.
 
 ## Performance
 
-Greedy decode on a live server, prompt `"The history of Rome is"`, `--ctx 4096`, V100 at 300 W power limit and 1365 MHz SM clock:
+Measured on this V100-SXM2-16GB at stock HBM 877.5 MHz, SM 1290 MHz, 300 W power limit, CUDA 12.9.1 `sm_70`, warm page cache. `llama.cpp` measured on the same GPU/clock with `llama-bench -p 64 -n 128 -r 3 -ngl 99 -fa on` (CUDA 12.9 build):
 
-| Test | This engine | llama.cpp `llama-bench` (same V100) |
+| Test | This engine | llama.cpp |
 |---|---:|---:|
-| 256 new tokens | **39.7 tok/s** (25.2 ms/token) | — |
-| 1,024 new tokens | **38.0 tok/s** (26.3 ms/token) | — |
-| 128 new tokens (`tg128`) | — | 50.50 tok/s |
-| 64-token prompt (`pp64`) | see below | 185.41 tok/s |
+| Prefill prompt (~64–78 tokens) | **~300–326 tok/s** | 174.6 tok/s (`pp64`) |
+| Single-request decode | **~44–45 tok/s** | 43.3 tok/s (`tg128`) |
+| 2 concurrent requests (aggregate, `--ctx 16384 --max-seqs 2`) | **~61–69 tok/s** | — |
+| 4 concurrent requests (aggregate, `--ctx 8192 --max-seqs 4`) | **~76 tok/s** | — |
+| Model ready (warm cache, upload 4.2 s) | **~5.0–5.7 s** | — |
 
-Current text prefill is token-by-token (no batched WMMA GEMM yet), so prompt processing is a known remaining bottleneck.
+Kernel-level timings at real model shapes (`--kernel-bench`, per token/layer unless noted):
 
-Kernel-level measurements:
+```text
+gemv QKV+gate               49.99 us   ~652 GB/s
+kv_norm_rope_append          4.16 us
+attn_decode_gated p5         6.81 us
+gemv Wo                     24.30 us   ~631 GB/s
+postnorm attn                7.41 us
+gemv FFN gate+up           202.16 us   ~740 GB/s
+swiglu_quant                 3.91 us
+gemv down                  102.99 us   ~726 GB/s
+postnorm ffn                 7.44 us
+gemv output (lm_head)      882.59 us   ~857 GB/s (≈95% of ~900 GB/s HBM2 peak)
+attn_decode_gated p2047     54.41 us
+```
 
-- Q4_K × Q8_1 DP4A GEMV, 32768×8192: **846 GB/s** sustained under volta-forever
-- Q4_K GEMV at real model shapes: 542–822 GB/s depending on matrix size
-- Model load: ~33 s including multithreaded in-place Q4_K repack and H2D upload
+Roofline notes: `lm_head` is already bandwidth-saturated; `wo`/`wfd`/QKV are limited by small-grid tail effects. Tested alternatives (split-K inside block, persistent grids, packed-header loads, row-reuse unrolling, xsum precompute) were all slower and are not kept. For batched decode, `gemm_q4k_f32_q8_tr_kernel` reuses each weight block across T tokens; T=2 GEMV costs ~1.2–1.36× a single token rather than 2×, giving the concurrent speedup.
 
 ## Correctness
 
@@ -135,35 +144,29 @@ llama.cpp:     13796 26 589 7963 323 11698 373 13796
 text:          " Paris. The capital of France is Paris"
 ```
 
-First-token logits vs `llama.cpp`:
+- Repeated identical runs produce **bit-identical logits** (same MD5) on the stock-clock V100.
+- First-token logits vs `llama.cpp`: cosine 0.999951 with INT8 KV (0.9999656 with FP16 KV), top-1/top-5 match, mean KL 3.8e-4.
+- WMMA prefill (T=16) vs sequential DP4A reference: greedy token match, cosine 0.99978, deterministic.
+- Concurrent multi-slot generation outputs match the same prompt run solo (greedy).
+- Speculative (`--spec-min-ngram 2`, which forces n-gram lookups) matches `--spec 0` token-for-token on tested prompts.
 
-```text
-top-1 match          yes
-top-5 overlap        5/5
-cosine similarity    0.9999656
-mean KL(ref||ours)   1.96e-4
-max abs diff         0.1813   (logit scale ~18)
-```
+## Known limitations
 
-## Known limitations / roadmap
-
-- Prefill is token-by-token; batched WMMA (`16x16x16` FP16->FP32) GEMM prefill is the next big step.
-- Single sequence / single request at a time; KV is overwritten per request.
-- Chat SSE is buffered into one content delta rather than streaming reasoning/final tokens incrementally.
-- KV cache is FP16 only; INT8/Q4 KV and pinned-memory host paging are planned.
+- Single sequence / continuous batching shares one GPU stream; slots are capped at `kMaxVerify = 8` concurrent sequences.
+- Multi-slot mode uses standard batched decode sampling (speculative decoding and per-request fused decode graphs stay in the single-slot path; T=1 active slot in multi-slot mode uses a per-slot fused CUDA graph).
+- Prefix KV cache is per slot, not shared across slots.
 - No tool calling, image, or video input support.
 - Tokenizer Unicode letter/number classes use glibc `C.UTF-8`; ASCII and tested multilingual prompts match `llama.cpp`, but rare Unicode categories may differ.
-- `nvidia-smi -lgc 1530,1530` and a 300 W power limit were used for benchmarks; reset with `sudo nvidia-smi -rgc` / `-pl 150`.
 
 ## Repo layout
 
 ```text
 Makefile
-src/main.cpp        GGUF loader, model runner, HTTP server, sampling
-src/kernels.cu/.h   CUDA kernels and launch wrappers
+src/main.cpp          GGUF loader, runner, CUDA graphs, HTTP server, scheduler, sampling
+src/kernels.cu/.h     CUDA kernels and launch wrappers
 src/tokenizer.h/.cpp  byte-level BPE tokenizer + GPT-4o pre-tokenizer + chat prompt builder
-src/json.h          minimal JSON parser/escaping
+src/json.h            minimal JSON parser/escaping
 tests/llama_probe.cpp  llama.cpp tokenization/logit reference dumper
-tests/q8_bench.cu   Q4_K x Q8_1 GEMV benchmark
+tests/q8_bench.cu     Q4_K x Q8_1 GEMV benchmark
 tests/shape_bench.cu  per-matrix-shape GEMV benchmark
 ```

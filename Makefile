@@ -1,9 +1,9 @@
-CUDA_IMAGE ?= nvidia/cuda:13.0.2-devel-ubuntu24.04
+CUDA_IMAGE ?= nvidia/cuda:12.9.1-devel-ubuntu24.04
 DOCKER_RUN = docker run --rm --user $$(id -u):$$(id -g) -e HOME=/tmp \
              -v $(CURDIR):/work -w /work $(CUDA_IMAGE)
 
 NVCC   := $(DOCKER_RUN) nvcc
-ARCH   := -gencode arch=compute_75,code=sm_75
+ARCH   := -gencode arch=compute_70,code=sm_70
 
 NVCCFLAGS := -O3 -std=c++17 $(ARCH) -lineinfo \
              -Xptxas=-v -Xptxas=--warn-on-spills
